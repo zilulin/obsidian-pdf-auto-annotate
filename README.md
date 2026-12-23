@@ -31,6 +31,7 @@ The plugin UI is in Chinese. It is desktop-only because the Feishu OAuth flow us
 ### Feishu Drive sync
 
 - Upload local PDFs (`原件文件夹`) and Markdown reading notes (`阅读文件夹`) to a chosen Feishu Drive folder.
+- **Folder structure mirroring (default on):** inside the target Feishu folder the plugin creates `原件/` and `阅读文件/` subfolders (using the local folder basenames) and mirrors the complete nested folder structure, including empty folders. It can be turned off with the **保留文件夹结构** toggle to upload everything flat into the target root folder instead.
 - Download PDFs and Markdown files from that Feishu folder into the local folders:
   - A downloaded PDF triggers the automatic Annotator note feature, just like a manually added PDF.
 - Sync directions: **both**, **upload only**, or **download only**.
@@ -93,6 +94,7 @@ The plugin signs in as **you** using Feishu OAuth (`user_access_token`), so it u
 | `drive:drive:readonly` | 查看、评论和下载云空间中所有文件 | 用户身份 | List the target folder contents and download PDF/Markdown files |
 | `drive:file:upload` | 上传文件 | 用户身份 | Upload new files, overwrite files, rename files, and multipart upload for files > 20 MB |
 | `drive:file:download` | 下载云空间下的文件 | 用户身份 | Download files (requested by the plugin's authorization URL; `drive:drive:readonly` also covers downloading, but keep both enabled so the OAuth scope request matches the app) |
+| `space:folder:create` | 创建云空间文件夹 | 用户身份 | Create the mirrored `原件/` and `阅读文件/` folders and subfolders in the target Feishu folder |
 | `offline_access` | 离线访问（刷新用户授权） | 用户身份 | Get a refresh token so the plugin can refresh `user_access_token` without asking you to log in every 2 hours |
 
 Not needed: `drive:drive` (full read/write), `drive:drive.metadata:readonly` (not enough for folder listing), `space:document:retrieve` (an alternative to `drive:drive:readonly`, not needed if you enable the latter), wiki permissions, bot/robot capability, or any tenant/app-identity scopes such as `tenant:tenant:readonly`.
@@ -123,7 +125,9 @@ Not needed: `drive:drive` (full read/write), `drive:drive.metadata:readonly` (no
 
 ### Sync behavior
 
-- Only **direct children** of the configured folders and Feishu folder are synced (subfolders are not recursed). Only PDF and `.md` binary files are synced; Feishu online documents (docx/sheets/bitable/...) are ignored.
+- With **保留文件夹结构** on (default), the plugin mirrors the local folder trees recursively: `原件/...` (PDFs) and `阅读文件/...` (Markdown notes) are created under the target Feishu folder, including subfolders and empty folders. Only PDF files under `原件` and `.md` files under `阅读文件` are synced; other local file types and Feishu online documents (docx/sheets/bitable/...) are ignored. Unrelated remote top-level folders/files are left untouched.
+- With **保留文件夹结构** off, only the direct files of `原件` and `阅读文件` are synced flat into the target root folder (legacy v1.1 behavior, no subfolders).
+- Previously uploaded flat files in the target root are not deleted or moved when switching to folder mirroring; delete them manually in Feishu if you do not want duplicates.
 - Upload overwrite uses the existing `file_token` field of Feishu's `upload_all` (or `upload_prepare` for >20 MB files). This field is supported by current Feishu Drive backends; if your tenant reports the overwrite protocol as unsupported, the sync report will show the failed item.
 - Deletions are never propagated.
 - Sync is manual (button or command palette); you can assign a hotkey to the command in Obsidian's Hotkeys settings.

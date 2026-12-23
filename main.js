@@ -11,6 +11,7 @@ const DEFAULT_SETTINGS = {
   feishuFolderToken: '',
   feishuSyncPdfs: true,
   feishuSyncNotes: true,
+  feishuMirrorFolders: true,
   feishuDirection: 'both',
   feishuAppId: '',
   feishuAppSecret: '',
@@ -27,6 +28,7 @@ const FEISHU_SCOPES = [
   'drive:drive:readonly',
   'drive:file:upload',
   'drive:file:download',
+  'space:folder:create',
   'offline_access'
 ];
 const FEISHU_SINGLE_UPLOAD_LIMIT = 20 * 1024 * 1024;
@@ -394,6 +396,12 @@ function joinPath(folder, name) {
   return base ? `${base}/${name}` : name;
 }
 
+function vaultDirname(p) {
+  const s = String(p || '');
+  const i = s.lastIndexOf('/');
+  return i > 0 ? s.slice(0, i) : '';
+}
+
 const FILENAME_REPLACEMENTS = {
   '<': '＜', '>': '＞', ':': '：', '"': '”', '/': '／', '\\': '＼',
   '|': '｜', '?': '？', '*': '＊', '#': '＃', '^': '＾', '[': '［', ']': '］'
@@ -655,6 +663,7 @@ class PdfAutoAnnotatePlugin extends Plugin {
     this.settings.feishuRedirectUri = String(this.settings.feishuRedirectUri || DEFAULT_SETTINGS.feishuRedirectUri);
     this.settings.feishuSyncPdfs = this.settings.feishuSyncPdfs !== false;
     this.settings.feishuSyncNotes = this.settings.feishuSyncNotes !== false;
+    this.settings.feishuMirrorFolders = this.settings.feishuMirrorFolders !== false;
     if (!this.settings.feishuSyncState || typeof this.settings.feishuSyncState !== 'object' || Array.isArray(this.settings.feishuSyncState)) {
       this.settings.feishuSyncState = {};
     }
@@ -1254,26 +1263,153 @@ class PdfAutoAnnotatePlugin extends Plugin {
     return data.data !== undefined ? data.data : data;
   }
 
-  async listFeishuFolder(folderToken) {
-    const map = new Map();
-    let pageToken = '';
-    for (let page = 0; page < 100; page++) {
-      const query = {
-        folder_token: folderToken,
-        page_size: '200',
-        order_by: 'EditedTime',
-        direction: 'DESC'
-      };
-      if (pageToken) query.page_token = pageToken;
-      const data = await this.feishuApiRequest({ path: '/drive/v1/files', method: 'GET', query });
-      for (const item of (data && data.files) || []) {
-        if (!item || item.type !== 'file' || typeof item.name !== 'string') continue;
-        if (!map.has(item.name)) map.set(item.name, item);
+  getSyncTopNames() {
+    const source = cleanFolderPath(this.settings.sourceFolder);
+    const output = cleanFolderPath(this.settings.outputFolder);
+    const sourceParts = source ? source.split('/').filter(Boolean) : [];
+    const outputParts = output ? output.split('/').filter(Boolean) : [];
+    const pdf = sourceParts.length ? sourceParts[sourceParts.length - 1] : '原件';
+    let note = outputParts.length ? outputParts[outputParts.length - 1] : '阅读文件';
+    if (note === pdf) note += ' (笔记)';
+    return { pdf: pdf || '原件', note: note || '阅读文件' };
+  }
+
+  mapRemoteKeyToLocal(remoteKey) {
+    const mirror = this.settings.feishuMirrorFolders !== false;
+    const sourceFolder = cleanFolderPath(this.settings.sourceFolder);
+    const outputFolder = cleanFolderPath(this.settings.outputFolder);
+    const key = String(remoteKey || '');
+    if (!key) return null;
+    if (mirror) {
+      const topNames = this.getSyncTopNames();
+      const parts = key.split('/');
+      if (parts.length < 2) return null;
+      const top = parts[0];
+      const restParts = parts.slice(1);
+      if (restParts.some((part) => !part || part === '.' || part === '..')) return null;
+      const rest = restParts.join('/');
+      const kind = remoteKindFromName(rest);
+      if (top === topNames.pdf && kind === 'pdf' && this.settings.feishuSyncPdfs) {
+        return {
+          kind: 'pdf',
+          folder: sourceFolder,
+          localPath: joinPath(sourceFolder, rest),
+          name: restParts[restParts.length - 1],
+          dirRel: restParts.slice(0, -1).join('/')
+        };
       }
-      if (!data || !data.has_more || !data.next_page_token) break;
-      pageToken = data.next_page_token;
+      if (top === topNames.note && kind === 'note' && this.settings.feishuSyncNotes) {
+        return {
+          kind: 'note',
+          folder: outputFolder,
+          localPath: joinPath(outputFolder, rest),
+          name: restParts[restParts.length - 1],
+          dirRel: restParts.slice(0, -1).join('/')
+        };
+      }
+      return null;
     }
-    return map;
+    if (key.includes('/')) return null;
+    const kind = remoteKindFromName(key);
+    if (kind === 'pdf' && this.settings.feishuSyncPdfs) {
+      return { kind: 'pdf', folder: sourceFolder, localPath: joinPath(sourceFolder, key), name: key, dirRel: '' };
+    }
+    if (kind === 'note' && this.settings.feishuSyncNotes) {
+      return { kind: 'note', folder: outputFolder, localPath: joinPath(outputFolder, key), name: key, dirRel: '' };
+    }
+    return null;
+  }
+
+  mapRemoteFolderToLocal(remoteFolder) {
+    if (this.settings.feishuMirrorFolders === false) return null;
+    const topNames = this.getSyncTopNames();
+    const sourceFolder = cleanFolderPath(this.settings.sourceFolder);
+    const outputFolder = cleanFolderPath(this.settings.outputFolder);
+    const p = String(remoteFolder || '');
+    if (!p) return null;
+    const pdfPrefix = topNames.pdf + '/';
+    const notePrefix = topNames.note + '/';
+    if (p === topNames.pdf && this.settings.feishuSyncPdfs) return sourceFolder;
+    if (p.startsWith(pdfPrefix) && this.settings.feishuSyncPdfs) return joinPath(sourceFolder, p.slice(pdfPrefix.length));
+    if (p === topNames.note && this.settings.feishuSyncNotes) return outputFolder;
+    if (p.startsWith(notePrefix) && this.settings.feishuSyncNotes) return joinPath(outputFolder, p.slice(notePrefix.length));
+    return null;
+  }
+
+  async listFeishuFolderTree(folderToken, recursive, topNames) {
+    const files = new Map();
+    const folders = new Map();
+    const visited = new Set();
+    const allowedTop = topNames ? new Set([topNames.pdf, topNames.note]) : null;
+    const walk = async (token, relPrefix, depth) => {
+      if (depth > 20 || visited.has(token)) return;
+      visited.add(token);
+      let pageToken = '';
+      for (let page = 0; page < 100; page++) {
+        const query = {
+          folder_token: token,
+          page_size: '200',
+          order_by: 'EditedTime',
+          direction: 'DESC'
+        };
+        if (pageToken) query.page_token = pageToken;
+        const data = await this.feishuApiRequest({ path: '/drive/v1/files', method: 'GET', query });
+        for (const item of (data && data.files) || []) {
+          if (!item || typeof item.name !== 'string') continue;
+          const relPath = relPrefix ? `${relPrefix}/${item.name}` : item.name;
+          if (item.type === 'folder') {
+            if (!recursive) continue;
+            if (depth === 0 && allowedTop && !allowedTop.has(item.name)) continue;
+            if (!folders.has(relPath)) folders.set(relPath, item.token);
+            await walk(item.token, relPath, depth + 1);
+          } else if (item.type === 'file') {
+            if (!files.has(relPath)) {
+              files.set(relPath, {
+                key: relPath,
+                name: item.name,
+                path: relPath,
+                token: item.token,
+                modified_time: item.modified_time,
+                created_time: item.created_time,
+                parentToken: token
+              });
+            }
+          }
+        }
+        if (!data || !data.has_more || !data.next_page_token) break;
+        pageToken = data.next_page_token;
+      }
+    };
+    await walk(folderToken, '', 0);
+    return { files, folders };
+  }
+
+  async createFeishuFolder(parentToken, name) {
+    const data = await this.feishuApiRequest({
+      path: '/drive/v1/files/create_folder',
+      method: 'POST',
+      contentType: 'application/json; charset=utf-8',
+      body: JSON.stringify({ name, folder_token: parentToken })
+    });
+    if (!data || !data.token) throw new Error('飞书创建文件夹未返回 token');
+    return data.token;
+  }
+
+  async ensureRemoteFolderPath(rootToken, remoteDirPath, remoteFolders) {
+    const dir = String(remoteDirPath || '').split('/').filter(Boolean).join('/');
+    if (!dir) return rootToken;
+    let parentToken = rootToken;
+    let current = '';
+    for (const part of dir.split('/')) {
+      current = current ? `${current}/${part}` : part;
+      let token = remoteFolders.get(current);
+      if (!token) {
+        token = await this.createFeishuFolder(parentToken, part);
+        remoteFolders.set(current, token);
+      }
+      parentToken = token;
+    }
+    return parentToken;
   }
 
   async ensureVaultFolder(folderPath) {
@@ -1308,50 +1444,64 @@ class PdfAutoAnnotatePlugin extends Plugin {
   }
 
   async collectLocalFeishuFiles() {
+    const mirror = this.settings.feishuMirrorFolders !== false;
+    const topNames = this.getSyncTopNames();
     const entries = [];
+    const folders = [];
+    const walk = async (folderObj, baseFolder, topName, relDir, kind) => {
+      for (const child of folderObj.children || []) {
+        if (Array.isArray(child.children)) {
+          if (!mirror) continue;
+          const childRel = relDir ? `${relDir}/${child.name}` : child.name;
+          folders.push({
+            topName,
+            relPath: childRel,
+            kind,
+            remotePath: `${topName}/${childRel}`
+          });
+          await walk(child, baseFolder, topName, childRel, kind);
+          continue;
+        }
+        if (kind === 'pdf' && !this.isPdfFile(child)) continue;
+        if (kind === 'note' && !this.isMarkdownFile(child)) continue;
+        const stat = await this.safeStat(child);
+        const relPath = relDir ? `${relDir}/${child.name}` : child.name;
+        entries.push({
+          key: mirror ? `${topName}/${relPath}` : child.name,
+          name: child.name,
+          kind,
+          file: child,
+          path: child.path,
+          folder: baseFolder,
+          folderPath: baseFolder,
+          topName: mirror ? topName : null,
+          relPath,
+          dirRel: relDir,
+          mtimeMs: stat && stat.mtime ? Number(stat.mtime) : 0,
+          size: stat && stat.size ? Number(stat.size) : 0
+        });
+      }
+    };
     const sourceFolder = cleanFolderPath(this.settings.sourceFolder);
     if (this.settings.feishuSyncPdfs) {
+      if (mirror) folders.push({ topName: topNames.pdf, relPath: '', kind: 'pdf', remotePath: topNames.pdf });
       const source = sourceFolder ? this.app.vault.getAbstractFileByPath(sourceFolder) : null;
       if (source && source.children) {
-        for (const child of source.children) {
-          if (!this.isPdfFile(child)) continue;
-          const stat = await this.safeStat(child);
-          entries.push({
-            name: child.name,
-            kind: 'pdf',
-            file: child,
-            path: child.path,
-            folder: sourceFolder,
-            mtimeMs: stat && stat.mtime ? Number(stat.mtime) : 0,
-            size: stat && stat.size ? Number(stat.size) : 0
-          });
-        }
+        await walk(source, sourceFolder, topNames.pdf, '', 'pdf');
       }
     }
     const outputFolder = cleanFolderPath(this.settings.outputFolder);
     if (this.settings.feishuSyncNotes) {
+      if (mirror) folders.push({ topName: topNames.note, relPath: '', kind: 'note', remotePath: topNames.note });
       const output = outputFolder ? this.app.vault.getAbstractFileByPath(outputFolder) : null;
       if (output && output.children) {
-        for (const child of output.children) {
-          if (!this.isMarkdownFile(child)) continue;
-          const stat = await this.safeStat(child);
-          entries.push({
-            name: child.name,
-            kind: 'note',
-            file: child,
-            path: child.path,
-            folder: outputFolder,
-            mtimeMs: stat && stat.mtime ? Number(stat.mtime) : 0,
-            size: stat && stat.size ? Number(stat.size) : 0
-          });
-        }
+        await walk(output, outputFolder, topNames.note, '', 'note');
       }
     }
-    return entries;
+    return { entries, folders, topNames };
   }
 
-  async uploadLocalEntryToFeishu(entry, existingRemoteToken) {
-    const folderToken = parseFeishuFolderToken(this.settings.feishuFolderToken);
+  async uploadLocalEntryToFeishu(entry, existingRemoteToken, parentToken) {
     let dataBytes;
     if (entry.kind === 'pdf') {
       dataBytes = new Uint8Array(await this.app.vault.readBinary(entry.file));
@@ -1365,7 +1515,7 @@ class PdfAutoAnnotatePlugin extends Plugin {
       const fields = {
         file_name: entry.name,
         parent_type: 'explorer',
-        parent_node: folderToken,
+        parent_node: parentToken,
         size: String(dataBytes.byteLength)
       };
       if (existingRemoteToken) fields.file_token = existingRemoteToken;
@@ -1387,7 +1537,7 @@ class PdfAutoAnnotatePlugin extends Plugin {
     const prepareBody = {
       file_name: entry.name,
       parent_type: 'explorer',
-      parent_node: folderToken,
+      parent_node: parentToken,
       size: dataBytes.byteLength
     };
     if (existingRemoteToken) prepareBody.file_token = existingRemoteToken;
@@ -1443,18 +1593,17 @@ class PdfAutoAnnotatePlugin extends Plugin {
     });
   }
 
-  async feishuDownloadToLocal(remoteName, remoteItem, existingLocal, kind) {
-    const folderPath = kind === 'pdf' ? cleanFolderPath(this.settings.sourceFolder) : cleanFolderPath(this.settings.outputFolder);
-    const localName = safeLocalName(remoteName);
-    const targetPath = joinPath(folderPath, localName);
+  async feishuDownloadToLocal(remoteItem, mapping, existingLocal) {
+    const targetPath = mapping.localPath;
+    const parentDir = vaultDirname(targetPath);
     const arrayBuffer = await this.feishuApiRequest({
       path: `/drive/v1/files/${encodeURIComponent(remoteItem.token)}/download`,
       method: 'GET',
       binaryResponse: true
     });
-    await this.ensureVaultFolder(folderPath);
+    if (parentDir) await this.ensureVaultFolder(parentDir);
     let file = existingLocal && existingLocal.file ? existingLocal.file : this.app.vault.getAbstractFileByPath(targetPath);
-    if (kind === 'note') {
+    if (mapping.kind === 'note') {
       const text = new TextDecoder('utf-8').decode(new Uint8Array(arrayBuffer));
       if (file && typeof file.path === 'string' && !Array.isArray(file.children)) {
         await this.app.vault.modify(file, text);
@@ -1492,9 +1641,14 @@ class PdfAutoAnnotatePlugin extends Plugin {
     try {
       progressNotice = new Notice('正在同步飞书云文档…', 0);
       await this.ensureFeishuToken(false);
-      const remoteMap = await this.listFeishuFolder(folderToken);
-      let localEntries = await this.collectLocalFeishuFiles();
-      const localMap = new Map(localEntries.map((entry) => [entry.name, entry]));
+      const mirror = this.settings.feishuMirrorFolders !== false;
+      const topNames = this.getSyncTopNames();
+      const tree = await this.listFeishuFolderTree(folderToken, mirror, mirror ? topNames : null);
+      const remoteMap = tree.files;
+      const remoteFolders = tree.folders;
+      let localData = await this.collectLocalFeishuFiles();
+      let localEntries = localData.entries;
+      const localMap = new Map(localEntries.map((entry) => [entry.key, entry]));
       const state = Object.assign({}, this.settings.feishuSyncState || {});
       const touchedNames = new Set();
       const failedNames = new Set();
@@ -1502,86 +1656,119 @@ class PdfAutoAnnotatePlugin extends Plugin {
         ? !!this.settings.feishuSyncPdfs
         : (kind === 'note' ? !!this.settings.feishuSyncNotes : false);
 
-      // Local rename -> rename the matching remote file (keeps the same file token).
-      if (direction !== 'download') {
-        for (const entry of localEntries) {
-          if (remoteMap.has(entry.name)) continue;
-          if (!allowedKind(entry.kind)) continue;
-          let oldName = null;
-          for (const [candidateName, prev] of Object.entries(state)) {
-            if (candidateName === entry.name) continue;
-            if (localMap.has(candidateName)) continue;
-            const remoteOld = remoteMap.get(candidateName);
-            if (!remoteOld) continue;
-            if (remoteKindFromName(candidateName) !== entry.kind) continue;
-            if (!prev || !prev.remoteToken || prev.remoteToken !== remoteOld.token) continue;
-            if (String(prev.remoteMtime) !== String(remoteOld.modified_time)) continue;
-            if (prev.localMtime && Math.abs(Number(entry.mtimeMs) - Number(prev.localMtime)) > 2000) continue;
-            oldName = candidateName;
-            break;
-          }
-          if (!oldName) continue;
-          const remoteOld = remoteMap.get(oldName);
+      // Mirror local folders to Feishu first (including empty folders).
+      if (mirror && direction !== 'download') {
+        for (const folder of localData.folders) {
+          if (!allowedKind(folder.kind)) continue;
           try {
-            await this.renameFeishuFile(remoteOld.token, entry.name);
-            const nowSec = String(Math.floor(Date.now() / 1000));
-            remoteMap.delete(oldName);
-            remoteMap.set(entry.name, Object.assign({}, remoteOld, { name: entry.name, modified_time: nowSec }));
-            delete state[oldName];
-            state[entry.name] = {
-              localMtime: entry.mtimeMs || 0,
-              remoteMtime: nowSec,
-              remoteToken: remoteOld.token
-            };
-            touchedNames.add(entry.name);
-            report.renamed += 1;
+            await this.ensureRemoteFolderPath(folderToken, folder.remotePath, remoteFolders);
           } catch (err) {
-            console.warn('[pdf-auto-annotate] feishu rename failed', oldName, entry.name, err);
+            report.failed += 1;
+            report.errors.push(`创建飞书文件夹失败 ${folder.remotePath}: ${err && err.message ? err.message : err}`);
           }
         }
       }
 
-      // Remote rename -> rename the local file by matching the file token recorded in sync state.
-      if (direction !== 'upload') {
-        const tokenToRemoteName = new Map();
-        for (const [name, item] of remoteMap.entries()) tokenToRemoteName.set(item.token, name);
-        for (const [oldName, prev] of Object.entries(state)) {
-          if (!prev || !prev.remoteToken) continue;
-          const newName = tokenToRemoteName.get(prev.remoteToken);
-          if (!newName || newName === oldName) continue;
-          const localOld = localMap.get(oldName);
-          if (!localOld) continue;
-          if (localMap.has(newName)) continue;
-          if (!allowedKind(localOld.kind)) continue;
-          if (remoteKindFromName(newName) !== localOld.kind) continue;
-          const localName = safeLocalName(newName);
-          const targetPath = joinPath(localOld.folder, localName);
+      // Mirror remote folders to local (including empty folders).
+      if (mirror && direction !== 'upload') {
+        for (const remoteFolderPath of remoteFolders.keys()) {
+          const localFolder = this.mapRemoteFolderToLocal(remoteFolderPath);
+          if (!localFolder) continue;
           try {
-            const renamedFile = await this.app.vault.rename(localOld.file, targetPath);
-            const stat = await this.safeStat(renamedFile || localOld.file);
-            const updated = Object.assign({}, localOld, {
-              name: localName,
-              file: renamedFile || localOld.file,
-              path: targetPath,
-              mtimeMs: stat && stat.mtime ? Number(stat.mtime) : localOld.mtimeMs
-            });
-            localMap.delete(oldName);
-            localEntries = localEntries.filter((item) => item !== localOld);
-            localEntries.push(updated);
-            localMap.set(localName, updated);
-            const remoteItem = remoteMap.get(newName);
-            delete state[oldName];
-            if (remoteItem) {
-              state[localName] = {
-                localMtime: updated.mtimeMs || 0,
-                remoteMtime: String(remoteItem.modified_time || ''),
-                remoteToken: remoteItem.token || ''
-              };
-              touchedNames.add(localName);
-            }
+            await this.ensureVaultFolder(localFolder);
+          } catch (err) {
+            report.failed += 1;
+            report.errors.push(`创建本地文件夹失败 ${localFolder}: ${err && err.message ? err.message : err}`);
+          }
+        }
+      }
+
+      // Local rename -> remote rename (same remote folder only).
+      if (direction !== 'download') {
+        for (const entry of localEntries) {
+          if (remoteMap.has(entry.key)) continue;
+          if (!allowedKind(entry.kind)) continue;
+          let oldKey = null;
+          for (const [candidateKey, prev] of Object.entries(state)) {
+            if (candidateKey === entry.key) continue;
+            if (localMap.has(candidateKey)) continue;
+            const remoteOld = remoteMap.get(candidateKey);
+            if (!remoteOld) continue;
+            if (remoteKindFromName(candidateKey) !== entry.kind) continue;
+            if (!prev || !prev.remoteToken || prev.remoteToken !== remoteOld.token) continue;
+            if (String(prev.remoteMtime) !== String(remoteOld.modified_time)) continue;
+            if (prev.localMtime && Math.abs(Number(entry.mtimeMs) - Number(prev.localMtime)) > 2000) continue;
+            if (vaultDirname(candidateKey) !== vaultDirname(entry.key)) continue;
+            oldKey = candidateKey;
+            break;
+          }
+          if (!oldKey) continue;
+          const remoteOld = remoteMap.get(oldKey);
+          try {
+            await this.renameFeishuFile(remoteOld.token, entry.name);
+            const nowSec = String(Math.floor(Date.now() / 1000));
+            remoteMap.delete(oldKey);
+            remoteMap.set(entry.key, Object.assign({}, remoteOld, { key: entry.key, name: entry.name, path: entry.key, modified_time: nowSec }));
+            delete state[oldKey];
+            state[entry.key] = {
+              localMtime: entry.mtimeMs || 0,
+              remoteMtime: nowSec,
+              remoteToken: remoteOld.token
+            };
+            touchedNames.add(entry.key);
             report.renamed += 1;
           } catch (err) {
-            console.warn('[pdf-auto-annotate] local rename for remote rename failed', oldName, newName, err);
+            console.warn('[pdf-auto-annotate] feishu rename failed', oldKey, entry.key, err);
+          }
+        }
+      }
+
+      // Remote rename/move -> local rename/move.
+      if (direction !== 'upload') {
+        const tokenToRemote = new Map();
+        for (const [key, item] of remoteMap.entries()) tokenToRemote.set(item.token, { key, item });
+        for (const [oldKey, prev] of Object.entries(state)) {
+          if (!prev || !prev.remoteToken) continue;
+          const found = tokenToRemote.get(prev.remoteToken);
+          if (!found || found.key === oldKey) continue;
+          const newKey = found.key;
+          const localOld = localMap.get(oldKey);
+          if (!localOld) continue;
+          if (localMap.has(newKey)) continue;
+          if (!allowedKind(localOld.kind)) continue;
+          const mapping = this.mapRemoteKeyToLocal(newKey);
+          if (!mapping || mapping.kind !== localOld.kind) continue;
+          try {
+            await this.ensureVaultFolder(vaultDirname(mapping.localPath));
+            const renamedFile = await this.app.vault.rename(localOld.file, mapping.localPath);
+            const stat = await this.safeStat(renamedFile || localOld.file);
+            const parts = newKey.split('/');
+            const updated = Object.assign({}, localOld, {
+              key: newKey,
+              name: mapping.name,
+              file: renamedFile || localOld.file,
+              path: mapping.localPath,
+              folder: mapping.folder,
+              folderPath: mapping.folder,
+              topName: mirror ? parts[0] : null,
+              relPath: mirror ? parts.slice(1).join('/') : newKey,
+              dirRel: mirror ? parts.slice(1, -1).join('/') : '',
+              mtimeMs: stat && stat.mtime ? Number(stat.mtime) : localOld.mtimeMs
+            });
+            localMap.delete(oldKey);
+            localEntries = localEntries.filter((item) => item !== localOld);
+            localEntries.push(updated);
+            localMap.set(newKey, updated);
+            delete state[oldKey];
+            state[newKey] = {
+              localMtime: updated.mtimeMs || 0,
+              remoteMtime: String(found.item.modified_time || ''),
+              remoteToken: found.item.token || ''
+            };
+            touchedNames.add(newKey);
+            report.renamed += 1;
+          } catch (err) {
+            console.warn('[pdf-auto-annotate] local rename for remote rename failed', oldKey, newKey, err);
           }
         }
       }
@@ -1592,7 +1779,13 @@ class PdfAutoAnnotatePlugin extends Plugin {
       for (const name of allNames) {
         const local = localMap.get(name) || null;
         const remote = remoteMap.get(name) || null;
-        const kind = local ? local.kind : remoteKindFromName(name);
+        let kind = local ? local.kind : null;
+        let mapping = null;
+        if (!local) {
+          mapping = this.mapRemoteKeyToLocal(name);
+          if (!mapping) continue;
+          kind = mapping.kind;
+        }
         if (!kind || !allowedKind(kind)) continue;
         try {
           if (local && !remote) {
@@ -1600,7 +1793,10 @@ class PdfAutoAnnotatePlugin extends Plugin {
               report.skipped += 1;
               continue;
             }
-            await this.uploadLocalEntryToFeishu(local, null);
+            const parentToken = mirror
+              ? await this.ensureRemoteFolderPath(folderToken, vaultDirname(name), remoteFolders)
+              : folderToken;
+            await this.uploadLocalEntryToFeishu(local, null, parentToken);
             report.uploaded += 1;
             touchedNames.add(name);
           } else if (!local && remote) {
@@ -1617,7 +1813,7 @@ class PdfAutoAnnotatePlugin extends Plugin {
               report.skipped += 1;
               continue;
             }
-            await this.feishuDownloadToLocal(name, remote, null, kind);
+            await this.feishuDownloadToLocal(remote, mapping, null);
             report.downloaded += 1;
             touchedNames.add(name);
           } else {
@@ -1645,7 +1841,10 @@ class PdfAutoAnnotatePlugin extends Plugin {
                 report.skipped += 1;
                 continue;
               }
-              await this.uploadLocalEntryToFeishu(local, remote.token);
+              const parentToken = mirror
+                ? await this.ensureRemoteFolderPath(folderToken, vaultDirname(name), remoteFolders)
+                : folderToken;
+              await this.uploadLocalEntryToFeishu(local, remote.token, parentToken);
               report.uploaded += 1;
               touchedNames.add(name);
             } else {
@@ -1653,7 +1852,14 @@ class PdfAutoAnnotatePlugin extends Plugin {
                 report.skipped += 1;
                 continue;
               }
-              await this.feishuDownloadToLocal(name, remote, local, kind);
+              mapping = mapping || this.mapRemoteKeyToLocal(name);
+              if (!mapping) {
+                report.failed += 1;
+                failedNames.add(name);
+                report.errors.push(`${name}: 无法映射到本地路径`);
+                continue;
+              }
+              await this.feishuDownloadToLocal(remote, mapping, local);
               report.downloaded += 1;
               touchedNames.add(name);
             }
@@ -1669,12 +1875,12 @@ class PdfAutoAnnotatePlugin extends Plugin {
       let remoteAfter = null;
       if (touchedNames.size > 0) {
         try {
-          remoteAfter = await this.listFeishuFolder(folderToken);
+          remoteAfter = (await this.listFeishuFolderTree(folderToken, mirror, mirror ? topNames : null)).files;
         } catch (err) {
           console.warn('[pdf-auto-annotate] could not refresh remote list for sync state', err);
         }
       }
-      const localAfterMap = new Map((await this.collectLocalFeishuFiles()).map((entry) => [entry.name, entry]));
+      const localAfterMap = new Map((await this.collectLocalFeishuFiles()).entries.map((entry) => [entry.key, entry]));
       const effectiveRemote = remoteAfter || remoteMap;
       const newState = Object.assign({}, state);
       for (const name of touchedNames) {
@@ -1848,6 +2054,16 @@ class PdfAutoAnnotateSettingTab extends PluginSettingTab {
         }));
 
     new Setting(containerEl)
+      .setName('保留文件夹结构')
+      .setDesc('在飞书目标文件夹下按本地文件夹名建立子文件夹，并完整镜像子文件夹结构（需要 space:folder:create 权限）；关闭后所有文件平铺在目标文件夹根目录')
+      .addToggle((toggle) => toggle
+        .setValue(this.plugin.settings.feishuMirrorFolders)
+        .onChange(async (value) => {
+          this.plugin.settings.feishuMirrorFolders = value;
+          await this.plugin.saveSettings();
+        }));
+
+    new Setting(containerEl)
       .setName('飞书 App ID')
       .setDesc('飞书开放平台自建应用的 App ID')
       .addText((text) => text
@@ -1894,7 +2110,7 @@ class PdfAutoAnnotateSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('飞书账号授权')
-      .setDesc('点击后在浏览器中打开飞书授权页，完成授权后会自动回到 Obsidian。需要应用已开通 drive:drive:readonly、drive:file:upload、drive:file:download、offline_access 权限')
+      .setDesc('点击后在浏览器中打开飞书授权页，完成授权后会自动回到 Obsidian。需要应用已开通 drive:drive:readonly、drive:file:upload、drive:file:download、space:folder:create、offline_access 权限')
       .addButton((button) => button
         .setButtonText('连接飞书')
         .setCta()
