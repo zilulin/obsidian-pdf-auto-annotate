@@ -1,9 +1,9 @@
 {
   "id": "pdf-auto-annotate",
   "name": "PDF Auto Annotate",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "minAppVersion": "1.5.0",
-  "description": "Auto-create Annotator notes for added PDFs, mirror/sync PDFs and Markdown notes with a Feishu Drive folder, and clean up old flat uploads.",
+  "description": "Auto-create Annotator notes, import PDFs from a local folder with duplicate checks, and mirror/sync PDFs and Markdown notes with a Feishu Drive folder.",
   "author": "zilulin",
   "authorUrl": "https://github.com/zilulin",
   "isDesktopOnly": true

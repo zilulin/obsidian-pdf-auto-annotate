@@ -457,6 +457,44 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function titleDedupKey(value) {
+  const s = cleanText(value).toLowerCase();
+  try {
+    return s.replace(/[\s\p{P}\p{S}]+/gu, '');
+  } catch (e) {
+    return s.replace(/[^a-z0-9\u4e00-\u9fff]+/g, '');
+  }
+}
+
+async function hashBytes(bytes) {
+  const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  try {
+    if (globalThis.crypto && globalThis.crypto.subtle && typeof globalThis.crypto.subtle.digest === 'function') {
+      const digest = await globalThis.crypto.subtle.digest('SHA-256', data);
+      return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+    }
+  } catch (e) { /* fall through */ }
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < data.length; i++) {
+    h1 ^= data[i];
+    h1 = Math.imul(h1, 0x01000193) >>> 0;
+    h2 ^= data[data.length - 1 - i];
+    h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+  }
+  return `fallback-${data.length}-${h1.toString(16)}-${h2.toString(16)}`;
+}
+
+function readFileArrayBuffer(file) {
+  if (file && typeof file.arrayBuffer === 'function') return file.arrayBuffer();
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(reader.result);
+    reader.onerror = () => reject(reader.error || new Error('读取文件失败'));
+    reader.readAsArrayBuffer(file);
+  });
+}
+
 /* -------------------------------------------------------------------------- */
 /* Feishu Drive sync helpers                                                  */
 /* -------------------------------------------------------------------------- */
@@ -585,6 +623,8 @@ class PdfAutoAnnotatePlugin extends Plugin {
     this.pendingTimers = new Map();
     this.processing = new Set();
     this.scanning = false;
+    this.importing = false;
+    this.pdfMetaCache = new Map();
     this.syncing = false;
     this.cleaning = false;
     this.feishuAuthServer = null;
@@ -610,6 +650,14 @@ class PdfAutoAnnotatePlugin extends Plugin {
       name: '为原件文件夹中缺少笔记的 PDF 生成笔记',
       callback: () => {
         void this.scanMissing({ silent: false });
+      }
+    });
+
+    this.addCommand({
+      id: 'import-pdf-folder',
+      name: '从本地文件夹批量导入论文',
+      callback: () => {
+        this.choosePdfImportFolder();
       }
     });
 
@@ -880,9 +928,14 @@ class PdfAutoAnnotatePlugin extends Plugin {
   async readPdfInfo(file) {
     const raw = await this.app.vault.readBinary(file);
     const bytes = raw instanceof Uint8Array ? raw : new Uint8Array(raw);
+    return this.readPdfInfoFromBytes(bytes);
+  }
+
+  async readPdfInfoFromBytes(bytes) {
+    const data = (bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes)).slice();
     const pdfjs = await loadPdfJs();
     const loadingTask = pdfjs.getDocument({
-      data: bytes,
+      data: data,
       cMapUrl: '/lib/pdfjs/cmaps/',
       cMapPacked: true,
       standardFontDataUrl: '/lib/pdfjs/standard_fonts/',
@@ -980,6 +1033,191 @@ class PdfAutoAnnotatePlugin extends Plugin {
       }
     } finally {
       this.scanning = false;
+    }
+  }
+
+  /* --------------------------- Folder PDF import --------------------------- */
+
+  choosePdfImportFolder() {
+    if (this.importing) {
+      new Notice('正在导入论文，请稍候…', 3000);
+      return;
+    }
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    input.setAttribute('webkitdirectory', '');
+    input.style.display = 'none';
+    let removed = false;
+    const cleanup = () => {
+      if (removed) return;
+      removed = true;
+      try { input.remove(); } catch (e) { /* ignore */ }
+    };
+    input.addEventListener('change', () => {
+      const files = Array.from(input.files || []);
+      cleanup();
+      if (!files.length) return;
+      void this.importPdfFiles(files);
+    });
+    document.body.appendChild(input);
+    input.click();
+    setTimeout(cleanup, 120000);
+  }
+
+  chooseUniqueVaultPath(destPath) {
+    if (!this.app.vault.getAbstractFileByPath(destPath)) return destPath;
+    const slash = destPath.lastIndexOf('/');
+    const dir = slash >= 0 ? destPath.slice(0, slash) : '';
+    const fileName = slash >= 0 ? destPath.slice(slash + 1) : destPath;
+    const dot = fileName.lastIndexOf('.');
+    const base = dot > 0 ? fileName.slice(0, dot) : fileName;
+    const ext = dot > 0 ? fileName.slice(dot) : '';
+    let index = 2;
+    let candidate = destPath;
+    do {
+      candidate = joinPath(dir, `${base} (${index})${ext}`);
+      index += 1;
+    } while (this.app.vault.getAbstractFileByPath(candidate));
+    return candidate;
+  }
+
+  async buildExistingPdfIndex() {
+    const hashes = new Set();
+    const titles = new Set();
+    const names = new Set();
+    const sourceFolder = cleanFolderPath(this.settings.sourceFolder);
+    const root = sourceFolder ? this.app.vault.getAbstractFileByPath(sourceFolder) : null;
+    const walk = async (folder) => {
+      for (const child of folder.children || []) {
+        if (Array.isArray(child.children)) {
+          await walk(child);
+          continue;
+        }
+        if (!this.isPdfFile(child)) continue;
+        names.add(String(child.name || '').toLowerCase());
+        const stat = await this.safeStat(child);
+        const cached = this.pdfMetaCache.get(child.path);
+        const mtime = stat && stat.mtime ? Number(stat.mtime) : 0;
+        const size = stat && stat.size ? Number(stat.size) : 0;
+        if (cached && cached.mtime === mtime && cached.size === size) {
+          if (cached.hash) hashes.add(cached.hash);
+          if (cached.titleKey) titles.add(cached.titleKey);
+          continue;
+        }
+        try {
+          const bytes = new Uint8Array(await this.app.vault.readBinary(child));
+          const hash = await hashBytes(bytes);
+          hashes.add(hash);
+          let titleKey = '';
+          try {
+            const info = await this.readPdfInfoFromBytes(bytes);
+            const picked = pickTitle({ info: info.info, items: info.items, pageHeight: info.pageHeight, filename: child.name });
+            if (picked && picked.source !== 'filename') titleKey = titleDedupKey(picked.title);
+          } catch (e) { /* ignore title extraction errors */ }
+          if (titleKey) titles.add(titleKey);
+          this.pdfMetaCache.set(child.path, { mtime, size, hash, titleKey });
+        } catch (err) {
+          console.warn('[pdf-auto-annotate] could not read existing PDF', child.path, err);
+        }
+      }
+    };
+    if (root && root.children) await walk(root);
+    return { hashes, titles, names };
+  }
+
+  async importPdfFiles(files) {
+    if (this.importing) {
+      new Notice('正在导入论文，请稍候…', 3000);
+      return null;
+    }
+    const pdfFiles = Array.from(files || []).filter((file) => file && /\.pdf$/i.test(String(file.name || '')));
+    if (!pdfFiles.length) {
+      new Notice('所选文件夹中没有 PDF 文件', 5000);
+      return null;
+    }
+    this.importing = true;
+    const progress = new Notice('正在核对并导入文件夹中的 PDF…', 0);
+    const summary = { imported: 0, notes: 0, skipped: 0, errors: [], importedFiles: [] };
+    try {
+      const sourceFolder = cleanFolderPath(this.settings.sourceFolder);
+      const outputFolder = cleanFolderPath(this.settings.outputFolder);
+      await this.ensureVaultFolder(sourceFolder);
+      await this.ensureVaultFolder(outputFolder);
+      const existing = await this.buildExistingPdfIndex();
+
+      for (const file of pdfFiles) {
+        try {
+          const arrayBuffer = await readFileArrayBuffer(file);
+          const bytes = new Uint8Array(arrayBuffer);
+          const hash = await hashBytes(bytes);
+          let picked = null;
+          try {
+            const pdfInfo = await this.readPdfInfoFromBytes(bytes);
+            picked = pickTitle({
+              info: pdfInfo.info,
+              items: pdfInfo.items,
+              pageHeight: pdfInfo.pageHeight,
+              filename: file.name
+            });
+          } catch (err) {
+            picked = null;
+          }
+          const titleKey = picked && picked.source !== 'filename' ? titleDedupKey(picked.title) : '';
+          const nameKey = String(file.name || '').toLowerCase();
+          const duplicate = existing.hashes.has(hash) ||
+            (titleKey ? existing.titles.has(titleKey) : existing.names.has(nameKey));
+          existing.hashes.add(hash);
+          if (titleKey) existing.titles.add(titleKey);
+          existing.names.add(nameKey);
+          if (duplicate) {
+            summary.skipped += 1;
+            continue;
+          }
+
+          const rawRel = String(file.webkitRelativePath || file.name || '').replace(/\\/g, '/');
+          const parts = rawRel.split('/').filter(Boolean);
+          const relParts = parts.length > 1 ? parts.slice(1) : parts;
+          const safeParts = relParts.map((part) => (part === '.' || part === '..' ? '_' : safeLocalName(part)));
+          let destPath = joinPath(sourceFolder, safeParts.join('/'));
+          if (!/\.pdf$/i.test(destPath)) destPath += '.pdf';
+          destPath = this.chooseUniqueVaultPath(destPath);
+          const parentDir = vaultDirname(destPath);
+          if (parentDir) await this.ensureVaultFolder(parentDir);
+          const newFile = await this.app.vault.createBinary(destPath, arrayBuffer);
+          summary.imported += 1;
+          summary.importedFiles.push(newFile.path);
+
+          try {
+            const noteFile = await this.createNoteForPdf(newFile, { open: false, silent: true, isBackfill: true });
+            if (noteFile) summary.notes += 1;
+          } catch (noteErr) {
+            summary.errors.push(`${file.name}: 创建笔记失败 ${noteErr && noteErr.message ? noteErr.message : noteErr}`);
+          }
+        } catch (err) {
+          summary.errors.push(`${file.name || 'PDF'}: ${err && err.message ? err.message : err}`);
+          console.error('[pdf-auto-annotate] import failed', file && file.name, err);
+        }
+      }
+
+      if (progress) progress.hide();
+      const message = `文件夹导入完成：新增 ${summary.imported} 篇论文，创建笔记 ${summary.notes} 篇，跳过已存在 ${summary.skipped} 篇${summary.errors.length ? `，失败/警告 ${summary.errors.length}` : ''}`;
+      if (summary.errors.length) {
+        new Notice(`${message}\n${summary.errors[0]}`, 9000);
+      } else {
+        new Notice(message, 5000);
+      }
+      return summary;
+    } catch (err) {
+      if (progress) progress.hide();
+      console.error('[pdf-auto-annotate] folder import failed', err);
+      new Notice(`文件夹导入失败：${err && err.message ? err.message : err}`, 8000);
+      return null;
+    } finally {
+      this.importing = false;
+      if (progress) {
+        try { progress.hide(); } catch (e) { /* ignore */ }
+      }
     }
   }
 
@@ -2122,10 +2360,20 @@ class PdfAutoAnnotateSettingTab extends PluginSettingTab {
           void this.plugin.scanMissing({ silent: false });
         }));
 
+    new Setting(containerEl)
+      .setName('从本地文件夹导入论文')
+      .setDesc('选择一个本地文件夹，读取其中所有 PDF：核对是否已在「原件」中（按 PDF 内容哈希和论文标题查重），不存在则复制到「原件」并在「阅读文件」创建 Annotate 笔记')
+      .addButton((button) => button
+        .setButtonText('选择文件夹并导入')
+        .setCta()
+        .onClick(() => {
+          this.plugin.choosePdfImportFolder();
+        }));
+
     containerEl.createEl('h3', { text: '飞书云文档同步' });
     containerEl.createEl('p', {
       cls: 'setting-item-description',
-      text: '需要先在飞书开放平台创建自建应用并授权。插件只同步 PDF 与 Markdown 笔记，不会删除任何一端的文件。'
+      text: '需要先在飞书开放平台创建自建应用并授权。插件只同步 PDF 与 Markdown 笔记；常规同步不会删除任何一端的文件。'
     });
 
     new Setting(containerEl)

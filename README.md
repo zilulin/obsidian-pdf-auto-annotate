@@ -28,6 +28,14 @@ The plugin UI is in Chinese. It is desktop-only because the Feishu OAuth flow us
 - Updates a note's `annotation-target` when the PDF is renamed.
 - Optional startup backfill and a command palette command to backfill missing notes.
 
+### Import papers from a local folder
+
+- Settings button **从本地文件夹导入论文 → 选择文件夹并导入** (or command palette: `PDF Auto Annotate: 从本地文件夹批量导入论文`).
+- Recursively reads all PDFs from the selected local folder.
+- Checks duplicates against `原件` by **PDF content SHA-256 hash** and normalized **paper title** (title extraction uses the same metadata/first-page logic).
+- Non-duplicate PDFs are copied into `原件` (preserving relative subfolders) with unique names if needed, and an Annotator note is created in `阅读文件`.
+- Duplicates and PDFs already in `原件` are skipped; a summary notice reports imported / notes / skipped counts.
+
 ### Feishu Drive sync
 
 - Upload local PDFs (`原件文件夹`) and Markdown reading notes (`阅读文件夹`) to a chosen Feishu Drive folder.
