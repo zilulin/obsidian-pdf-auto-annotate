@@ -638,10 +638,10 @@ class PdfAutoAnnotatePlugin extends Plugin {
     });
 
     this.addCommand({
-      id: 'feishu-cleanup-legacy-flat',
-      name: '清理飞书目标文件夹中旧的平铺文件',
+      id: 'feishu-cleanup-all-files',
+      name: '清理飞书目标文件夹下的所有文件',
       callback: () => {
-        void this.promptCleanupLegacyFlatFiles();
+        void this.promptCleanupFeishuFolderFiles();
       }
     });
 
@@ -1630,52 +1630,36 @@ class PdfAutoAnnotatePlugin extends Plugin {
     return file;
   }
 
-  async findLegacyFlatCandidates() {
+  async findCleanupCandidates() {
     const folderToken = parseFeishuFolderToken(this.settings.feishuFolderToken);
     if (!folderToken) throw new Error('请先在插件设置中填写飞书云文档文件夹链接或 token');
-    if (this.settings.feishuMirrorFolders === false) {
-      throw new Error('当前未开启「保留文件夹结构」：根目录文件就是同步目标，没有旧平铺文件可清理');
-    }
     await this.ensureFeishuToken(false);
-    const localData = await this.collectLocalFeishuFiles();
-    const namesByKind = { pdf: new Set(), note: new Set() };
-    for (const entry of localData.entries) {
-      if (namesByKind[entry.kind]) namesByKind[entry.kind].add(entry.name);
-    }
-    const tree = await this.listFeishuFolderTree(folderToken, false, null);
-    const candidates = [];
-    for (const [name, item] of tree.files.entries()) {
-      if (name.includes('/')) continue;
-      const kind = remoteKindFromName(name);
-      if (!kind) continue;
-      if (!namesByKind[kind] || !namesByKind[kind].has(name)) continue;
-      candidates.push(item);
-    }
-    candidates.sort((a, b) => a.name.localeCompare(b.name));
-    return { folderToken, candidates };
+    const tree = await this.listFeishuFolderTree(folderToken, true, null);
+    const candidates = Array.from(tree.files.values()).sort((a, b) => a.path.localeCompare(b.path));
+    return { folderToken, candidates, folders: Array.from(tree.folders.keys()) };
   }
 
-  async promptCleanupLegacyFlatFiles() {
+  async promptCleanupFeishuFolderFiles() {
     if (this.cleaning) {
-      new Notice('正在清理旧平铺文件，请稍候…', 3000);
+      new Notice('正在清理飞书文件夹中的文件，请稍候…', 3000);
       return;
     }
     try {
-      const { folderToken, candidates } = await this.findLegacyFlatCandidates();
+      const { folderToken, candidates } = await this.findCleanupCandidates();
       if (!candidates.length) {
-        new Notice('飞书目标文件夹根目录没有可清理的旧平铺文件', 5000);
+        new Notice('飞书目标文件夹下没有可清理的文件', 5000);
         return;
       }
-      new CleanupLegacyFlatModal(this.app, this, candidates, folderToken).open();
+      new CleanupFeishuFolderModal(this.app, this, candidates, folderToken).open();
     } catch (err) {
-      new Notice(`检查旧平铺文件失败：${err && err.message ? err.message : err}`, 8000);
+      new Notice(`检查飞书文件夹失败：${err && err.message ? err.message : err}`, 8000);
     }
   }
 
-  async deleteLegacyFlatFiles(candidates, folderToken) {
+  async deleteFeishuFolderFiles(candidates, folderToken) {
     if (this.cleaning) return null;
     this.cleaning = true;
-    const progress = new Notice('正在清理旧的平铺文件…', 0);
+    const progress = new Notice('正在清理飞书文件夹中的文件…', 0);
     let deleted = 0;
     const errors = [];
     try {
@@ -1691,19 +1675,19 @@ class PdfAutoAnnotatePlugin extends Plugin {
           if (err && err.code === 1061007) {
             deleted += 1;
           } else {
-            errors.push(`${item.name}: ${err && err.message ? err.message : err}`);
+            errors.push(`${item.path || item.name}: ${err && err.message ? err.message : err}`);
             continue;
           }
         }
         const state = this.settings.feishuSyncState || {};
         for (const key of Object.keys(state)) {
           const value = state[key];
-          if (key === item.name || (value && value.remoteToken === item.token)) delete state[key];
+          if (key === item.path || key === item.name || (value && value.remoteToken === item.token)) delete state[key];
         }
       }
       if (deleted > 0) await this.saveSettings();
       if (progress) progress.hide();
-      const summary = `旧平铺文件清理完成：已删除 ${deleted} 个${errors.length ? `，失败 ${errors.length}` : ''}`;
+      const summary = `飞书文件夹清理完成：已删除 ${deleted} 个文件${errors.length ? `，失败 ${errors.length}` : ''}`;
       new Notice(errors.length ? `${summary}\n${errors[0]}` : summary, errors.length ? 9000 : 5000);
       return { deleted, failed: errors.length, errors };
     } finally {
@@ -2025,7 +2009,7 @@ class PdfAutoAnnotatePlugin extends Plugin {
   }
 }
 
-class CleanupLegacyFlatModal extends Modal {
+class CleanupFeishuFolderModal extends Modal {
   constructor(app, plugin, candidates, folderToken) {
     super(app);
     this.plugin = plugin;
@@ -2036,14 +2020,14 @@ class CleanupLegacyFlatModal extends Modal {
   onOpen() {
     const { contentEl } = this;
     contentEl.empty();
-    this.setTitle('清理飞书里的旧平铺文件');
+    this.setTitle('清理飞书目标文件夹下的所有文件');
     contentEl.createEl('p', {
-      text: `将在飞书目标文件夹根目录删除以下 ${this.candidates.length} 个与本地文件重名的旧平铺文件。只删除根目录里的这些文件，不会删除本地文件，也不会删除「原件」「阅读文件」子文件夹。删除后文件会进入飞书回收站。`
+      text: `将在飞书目标文件夹及其所有子文件夹中删除以下 ${this.candidates.length} 个文件（包括「原件」「阅读文件」里的同步文件）。文件夹本身会保留，本地文件不会删除，删除后文件会进入飞书回收站；之后再次同步会重新上传本地文件。`
     });
     const list = contentEl.createEl('ul');
     const maxShow = 50;
     for (const item of this.candidates.slice(0, maxShow)) {
-      list.createEl('li', { text: item.name });
+      list.createEl('li', { text: item.path || item.name });
     }
     if (this.candidates.length > maxShow) {
       contentEl.createEl('p', { text: `……还有 ${this.candidates.length - maxShow} 个文件` });
@@ -2053,11 +2037,11 @@ class CleanupLegacyFlatModal extends Modal {
         .setButtonText('取消')
         .onClick(() => this.close()))
       .addButton((button) => button
-        .setButtonText(`删除 ${this.candidates.length} 个旧文件`)
+        .setButtonText(`删除 ${this.candidates.length} 个文件`)
         .setWarning()
         .onClick(() => {
           this.close();
-          void this.plugin.deleteLegacyFlatFiles(this.candidates, this.folderToken);
+          void this.plugin.deleteFeishuFolderFiles(this.candidates, this.folderToken);
         }));
   }
 
@@ -2289,13 +2273,13 @@ class PdfAutoAnnotateSettingTab extends PluginSettingTab {
         }));
 
     new Setting(containerEl)
-      .setName('清理旧平铺文件')
-      .setDesc('删除飞书目标文件夹根目录中与本地文件重名的旧平铺文件（不会删除 原件/ 和 阅读文件/ 子文件夹，删除前会弹窗确认；需要 space:document:delete 权限）')
+      .setName('清理文件夹下的所有文件')
+      .setDesc('删除飞书目标文件夹及其所有子文件夹中的全部文件（文件夹本身保留，本地文件不受影响；删除前会弹窗确认；需要 space:document:delete 权限）')
       .addButton((button) => button
-        .setButtonText('清理旧平铺文件')
+        .setButtonText('清理所有文件')
         .setWarning()
         .onClick(() => {
-          void this.plugin.promptCleanupLegacyFlatFiles();
+          void this.plugin.promptCleanupFeishuFolderFiles();
         }));
   }
 }
