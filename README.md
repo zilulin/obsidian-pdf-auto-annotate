@@ -37,7 +37,8 @@ The plugin UI is in Chinese. It is desktop-only because the Feishu OAuth flow us
 - Sync directions: **both**, **upload only**, or **download only**.
 - Two-way sync keeps a local sync state per file, compares modification times, and lets the newer side win.
 - Renames are propagated when the sync state can identify the file (local rename → remote rename via Feishu Drive API; remote rename → local rename by matching file token).
-- Never deletes any file on either side. A deleted local file is not resurrected by two-way sync; use **download only** if you want to restore it from Feishu.
+- Never deletes any file during normal sync. A deleted local file is not resurrected by two-way sync; use **download only** if you want to restore it from Feishu.
+- A separate **清理旧平铺文件** command/settings button can delete old flat files in the target root folder that have the same name as a local synced file (for cleaning up files uploaded by v1.1 before folder mirroring). It asks for confirmation in a modal first and never touches the `原件/` / `阅读文件/` subfolders or local files.
 - Files larger than 20 MB are uploaded with Feishu's multipart upload API; smaller files use `upload_all`.
 - Manual sync via settings buttons or command palette:
   - `PDF Auto Annotate: 同步飞书云文档`
@@ -95,6 +96,7 @@ The plugin signs in as **you** using Feishu OAuth (`user_access_token`), so it u
 | `drive:file:upload` | 上传文件 | 用户身份 | Upload new files, overwrite files, rename files, and multipart upload for files > 20 MB |
 | `drive:file:download` | 下载云空间下的文件 | 用户身份 | Download files (requested by the plugin's authorization URL; `drive:drive:readonly` also covers downloading, but keep both enabled so the OAuth scope request matches the app) |
 | `space:folder:create` | 创建云空间文件夹 | 用户身份 | Create the mirrored `原件/` and `阅读文件/` folders and subfolders in the target Feishu folder |
+| `space:document:delete` | 删除云空间文件夹和云文档 | 用户身份 | Only needed for the optional **清理旧平铺文件** cleanup command (deletes old flat root files; normal sync never deletes) |
 | `offline_access` | 离线访问（刷新用户授权） | 用户身份 | Get a refresh token so the plugin can refresh `user_access_token` without asking you to log in every 2 hours |
 
 Not needed: `drive:drive` (full read/write), `drive:drive.metadata:readonly` (not enough for folder listing), `space:document:retrieve` (an alternative to `drive:drive:readonly`, not needed if you enable the latter), wiki permissions, bot/robot capability, or any tenant/app-identity scopes such as `tenant:tenant:readonly`.
@@ -127,7 +129,7 @@ Not needed: `drive:drive` (full read/write), `drive:drive.metadata:readonly` (no
 
 - With **保留文件夹结构** on (default), the plugin mirrors the local folder trees recursively: `原件/...` (PDFs) and `阅读文件/...` (Markdown notes) are created under the target Feishu folder, including subfolders and empty folders. Only PDF files under `原件` and `.md` files under `阅读文件` are synced; other local file types and Feishu online documents (docx/sheets/bitable/...) are ignored. Unrelated remote top-level folders/files are left untouched.
 - With **保留文件夹结构** off, only the direct files of `原件` and `阅读文件` are synced flat into the target root folder (legacy v1.1 behavior, no subfolders).
-- Previously uploaded flat files in the target root are not deleted or moved when switching to folder mirroring; delete them manually in Feishu if you do not want duplicates.
+- Previously uploaded flat files in the target root are not deleted or moved when switching to folder mirroring. Run **清理旧平铺文件** (settings button or command palette: `PDF Auto Annotate: 清理飞书目标文件夹中旧的平铺文件`) to remove root-level files whose names match local synced files, or delete them manually in Feishu. The cleanup command requires the `space:document:delete` permission and shows a confirmation dialog listing the files first.
 - Upload overwrite uses the existing `file_token` field of Feishu's `upload_all` (or `upload_prepare` for >20 MB files). This field is supported by current Feishu Drive backends; if your tenant reports the overwrite protocol as unsupported, the sync report will show the failed item.
 - Deletions are never propagated.
 - Sync is manual (button or command palette); you can assign a hotkey to the command in Obsidian's Hotkeys settings.
