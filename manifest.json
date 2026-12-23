@@ -1,0 +1,10 @@
+{
+  "id": "pdf-auto-annotate",
+  "name": "PDF Auto Annotate",
+  "version": "1.0.0",
+  "minAppVersion": "1.5.0",
+  "description": "Automatically create Annotator notes named by the paper's title when a PDF is added to a folder.",
+  "author": "zilulin",
+  "authorUrl": "https://github.com/zilulin",
+  "isDesktopOnly": false
+}
