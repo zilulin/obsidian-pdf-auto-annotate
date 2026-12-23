@@ -24,7 +24,7 @@ const FEISHU_AUTHORIZE_URL = 'https://accounts.feishu.cn/open-apis/authen/v1/aut
 const FEISHU_TOKEN_URL = 'https://accounts.feishu.cn/oauth/v3/token';
 const FEISHU_API_BASE = 'https://open.feishu.cn/open-apis';
 const FEISHU_SCOPES = [
-  'drive:drive.metadata:readonly',
+  'drive:drive:readonly',
   'drive:file:upload',
   'drive:file:download',
   'offline_access'
@@ -529,6 +529,9 @@ function feishuErrorMessage(data, status) {
     : (Array.isArray(data.permission_violations) ? data.permission_violations : []);
   if (violations.length) {
     parts.push(`缺少权限：${violations.map((v) => v.subject || v.type || '').filter(Boolean).join(', ')}`);
+  }
+  if (data.code === 99991679) {
+    parts.push('（请在飞书开发者后台开通上面列出的权限并发布应用版本，然后在插件设置中重新点击「连接飞书」完成授权）');
   }
   return parts.join(' ') || `HTTP ${status || 'error'}`;
 }
@@ -1891,7 +1894,7 @@ class PdfAutoAnnotateSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('飞书账号授权')
-      .setDesc('点击后在浏览器中打开飞书授权页，完成授权后会自动回到 Obsidian。需要应用已开通 drive:drive.metadata:readonly、drive:file:upload、drive:file:download、offline_access 权限')
+      .setDesc('点击后在浏览器中打开飞书授权页，完成授权后会自动回到 Obsidian。需要应用已开通 drive:drive:readonly、drive:file:upload、drive:file:download、offline_access 权限')
       .addButton((button) => button
         .setButtonText('连接飞书')
         .setCta()

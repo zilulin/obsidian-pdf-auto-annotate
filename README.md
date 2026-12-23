@@ -87,7 +87,7 @@ The plugin signs in as **you** using Feishu OAuth, so it can access a folder in 
 1. Go to [Feishu Open Platform](https://open.feishu.cn/app) and create a **Custom App** (自建应用).
 2. Under **Credentials & Basic Info** (凭证与基础信息), copy the **App ID** and **App Secret**.
 3. Under **Permissions & Scopes** (权限管理), enable:
-   - `drive:drive.metadata:readonly` — list files/folders metadata
+   - `drive:drive:readonly` — list files and download files in the Drive folder (查看、评论和下载云空间中所有文件)
    - `drive:file:upload` — upload files and rename files
    - `drive:file:download` — download files
    - `offline_access` — get a refresh token so the plugin can refresh authorization automatically
