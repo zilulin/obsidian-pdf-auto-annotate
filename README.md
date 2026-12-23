@@ -80,17 +80,25 @@ The plugin UI is in Chinese. It is desktop-only because the Feishu OAuth flow us
 
 ## Feishu sync setup
 
-The plugin signs in as **you** using Feishu OAuth, so it can access a folder in your personal Feishu Drive without adding a bot as a collaborator.
+The plugin signs in as **you** using Feishu OAuth (`user_access_token`), so it uses your own permission to a Feishu Drive folder you can edit. The folder, the app, and the account used for browser authorization must all belong to the same Feishu account/organization (a folder in a personal `my.feishu.cn` account may not be accessible through the Open API; use a team/organization account's `云空间 → 我的空间` folder if you hit 1061004).
 
 ### 1. Create a Feishu custom app
 
 1. Go to [Feishu Open Platform](https://open.feishu.cn/app) and create a **Custom App** (自建应用).
 2. Under **Credentials & Basic Info** (凭证与基础信息), copy the **App ID** and **App Secret**.
-3. Under **Permissions & Scopes** (权限管理), enable:
-   - `drive:drive:readonly` — list files and download files in the Drive folder (查看、评论和下载云空间中所有文件)
-   - `drive:file:upload` — upload files and rename files
-   - `drive:file:download` — download files
-   - `offline_access` — get a refresh token so the plugin can refresh authorization automatically
+3. Under **Permissions & Scopes** (权限管理), enable these **user-identity** (用户身份) permissions:
+
+| Scope | 飞书后台权限名称 | Identity | Used for |
+|---|---|---|---|
+| `drive:drive:readonly` | 查看、评论和下载云空间中所有文件 | 用户身份 | List the target folder contents and download PDF/Markdown files |
+| `drive:file:upload` | 上传文件 | 用户身份 | Upload new files, overwrite files, rename files, and multipart upload for files > 20 MB |
+| `drive:file:download` | 下载云空间下的文件 | 用户身份 | Download files (requested by the plugin's authorization URL; `drive:drive:readonly` also covers downloading, but keep both enabled so the OAuth scope request matches the app) |
+| `offline_access` | 离线访问（刷新用户授权） | 用户身份 | Get a refresh token so the plugin can refresh `user_access_token` without asking you to log in every 2 hours |
+
+Not needed: `drive:drive` (full read/write), `drive:drive.metadata:readonly` (not enough for folder listing), `space:document:retrieve` (an alternative to `drive:drive:readonly`, not needed if you enable the latter), wiki permissions, bot/robot capability, or any tenant/app-identity scopes such as `tenant:tenant:readonly`.
+
+> After adding or changing permissions, you must create and publish a new app version. Then click **断开连接** and **连接飞书** again in the plugin settings: existing tokens do not gain new scopes automatically.
+
 4. Under **Security Settings** (安全设置) → **Redirect URLs** (重定向 URL), add exactly:
 
    ```text
@@ -98,7 +106,7 @@ The plugin signs in as **you** using Feishu OAuth, so it can access a folder in 
    ```
 
    If you use a different port in the plugin's "本地回调地址" setting, add that exact URL instead.
-5. Publish a version of the app and make sure your Feishu account can use it (approval by the organization admin may be required).
+5. Publish a new app version after changing permissions (approval by the organization admin may be required).
 
 ### 2. Configure the plugin
 
