@@ -1,35 +1,53 @@
 # PDF Auto Annotate
 
-An Obsidian plugin that works with [Annotator](https://github.com/elizabethmcd/obsidian-annotator) (plugin id `obsidian-annotator`).
+An Obsidian plugin that works with [Annotator](https://github.com/elizabethmcd/obsidian-annotator) (`obsidian-annotator`).
 
-When you drop a PDF into your source folder (default: `原件`), it automatically creates an Annotator note in your reading folder (default: `阅读文件`) whose filename is the **paper's title** from the PDF — not the journal name.
+- When you drop a PDF into your source folder (default: `原件`), it automatically creates an Annotator note in your reading folder (default: `阅读文件`) named after the **paper's title** from the PDF — not the journal name.
+- It can also **sync your PDFs and Markdown notes with a Feishu (Lark) Drive folder** in both directions.
 
 ```markdown
 ---
-annotation-target: 原件/My Paper Title.pdf
+annotation-target: 原件/My Paper.pdf
 ---
 ```
 
-The plugin UI is currently in Chinese.
+The plugin UI is in Chinese. It is desktop-only because the Feishu OAuth flow uses a local loopback callback server.
 
 ## Features
 
-- Automatically creates an Annotator markdown note when a PDF is added to the source folder.
+### Automatic Annotator notes
+
+- Creates an Annotator markdown note when a PDF is added to the source folder.
 - Names the note with the paper title:
-  1. Uses the PDF metadata `Title` when it looks like a real paper title.
+  1. Uses PDF metadata `Title` when it looks like a real paper title.
   2. Rejects metadata titles that are empty, generic, filename-like, or journal names (for example *Journal of Sound and Vibration*, *Engineering Analysis with Boundary Elements*, *Computer Methods in Applied Mechanics and Engineering*, *Computer Physics Communications*, etc.).
   3. Otherwise extracts the title from the first page layout by finding the largest-font text block, skipping journal banners, headers, DOI lines, authors, etc.
   4. Falls back to the PDF filename if no title can be read.
-- Never creates duplicate notes for the same PDF (existing notes are detected via their `annotation-target` frontmatter).
-- Handles filename collisions by appending ` (2)`, ` (3)`, ...
-- Updates an existing note's `annotation-target` when the PDF is renamed.
-- Optional startup backfill: scans the source folder and creates notes for PDFs that do not have one yet.
-- Command palette command to backfill missing notes on demand.
+- Detects existing notes by their `annotation-target` frontmatter, so it never creates duplicates for the same PDF.
+- Handles filename collisions with ` (2)`, ` (3)`, ...
+- Updates a note's `annotation-target` when the PDF is renamed.
+- Optional startup backfill and a command palette command to backfill missing notes.
+
+### Feishu Drive sync
+
+- Upload local PDFs (`原件文件夹`) and Markdown reading notes (`阅读文件夹`) to a chosen Feishu Drive folder.
+- Download PDFs and Markdown files from that Feishu folder into the local folders:
+  - A downloaded PDF triggers the automatic Annotator note feature, just like a manually added PDF.
+- Sync directions: **both**, **upload only**, or **download only**.
+- Two-way sync keeps a local sync state per file, compares modification times, and lets the newer side win.
+- Renames are propagated when the sync state can identify the file (local rename → remote rename via Feishu Drive API; remote rename → local rename by matching file token).
+- Never deletes any file on either side. A deleted local file is not resurrected by two-way sync; use **download only** if you want to restore it from Feishu.
+- Files larger than 20 MB are uploaded with Feishu's multipart upload API; smaller files use `upload_all`.
+- Manual sync via settings buttons or command palette:
+  - `PDF Auto Annotate: 同步飞书云文档`
+  - `PDF Auto Annotate: 上传本地论文到飞书云文档`
+  - `PDF Auto Annotate: 从飞书云文档下载论文`
 
 ## Requirements
 
-- Obsidian 1.5.0 or newer.
-- [Annotator](https://github.com/elizabethmcd/obsidian-annotator) (`obsidian-annotator`) enabled to actually render the notes as PDF annotations.
+- Obsidian 1.5.0 or newer (desktop).
+- [Annotator](https://github.com/elizabethmcd/obsidian-annotator) (`obsidian-annotator`) enabled to render the notes as PDF annotations.
+- For Feishu sync: a Feishu custom app with the permissions listed below.
 
 ## Installation (manual)
 
@@ -46,7 +64,7 @@ The plugin UI is currently in Chinese.
 ## Usage
 
 1. Open plugin settings and set:
-   - **原件文件夹 / Source folder**: the folder where you drop PDFs (default `原件`)
+   - **原件文件夹 / Source folder**: where you drop PDFs (default `原件`)
    - **阅读文件夹 / Reading folder**: where Annotator notes are created (default `阅读文件`)
 2. Drop a PDF into the source folder (from Finder/Explorer or inside Obsidian).
 3. A note named after the paper title is created in the reading folder. If **新建后打开笔记** is on, it opens in a new tab; Annotator's default annotation mode renders it immediately.
@@ -55,14 +73,55 @@ The plugin UI is currently in Chinese.
 
 - **原件文件夹**: source folder (vault-relative path)
 - **阅读文件夹**: output folder (vault-relative path)
-- **新建后打开笔记**: open the new note after it is created (default on)
-- **生成后弹出提示**: show a notice on success/failure (default on)
-- **启动时补全缺失的笔记**: backfill missing notes on Obsidian startup (default on)
+- **新建后打开笔记**: open the new note after creation (default on)
+- **生成后弹出提示**: show notices on success/failure (default on)
+- **启动时补全缺失的笔记**: backfill missing notes on startup (default on)
 - **立即补全 / 立即扫描**: scan the source folder and create notes for PDFs without one
 
-### Commands
+## Feishu sync setup
 
-- `PDF Auto Annotate: 为原件文件夹中缺少笔记的 PDF 生成笔记` — backfill missing notes.
+The plugin signs in as **you** using Feishu OAuth, so it can access a folder in your personal Feishu Drive without adding a bot as a collaborator.
+
+### 1. Create a Feishu custom app
+
+1. Go to [Feishu Open Platform](https://open.feishu.cn/app) and create a **Custom App** (自建应用).
+2. Under **Credentials & Basic Info** (凭证与基础信息), copy the **App ID** and **App Secret**.
+3. Under **Permissions & Scopes** (权限管理), enable:
+   - `drive:drive.metadata:readonly` — list files/folders metadata
+   - `drive:file:upload` — upload files and rename files
+   - `drive:file:download` — download files
+   - `offline_access` — get a refresh token so the plugin can refresh authorization automatically
+4. Under **Security Settings** (安全设置) → **Redirect URLs** (重定向 URL), add exactly:
+
+   ```text
+   http://127.0.0.1:17890/callback
+   ```
+
+   If you use a different port in the plugin's "本地回调地址" setting, add that exact URL instead.
+5. Publish a version of the app and make sure your Feishu account can use it (approval by the organization admin may be required).
+
+### 2. Configure the plugin
+
+1. In the plugin settings, fill in **飞书 App ID**, **飞书 App Secret**, and **本地回调地址**.
+2. Paste the target Feishu folder URL into **飞书云文档文件夹**:
+
+   ```text
+   https://xxx.feishu.cn/drive/folder/fldcn...
+   ```
+
+   (A raw folder token starting with `fld...` also works.)
+3. Click **连接飞书**. Your browser opens the Feishu authorization page; after you approve, it redirects to the local callback and the plugin stores the access/refresh tokens.
+4. Optionally toggle **同步 PDF 原件** / **同步阅读笔记**, choose **同步方向**, and click **立即同步**.
+
+### Sync behavior
+
+- Only **direct children** of the configured folders and Feishu folder are synced (subfolders are not recursed). Only PDF and `.md` binary files are synced; Feishu online documents (docx/sheets/bitable/...) are ignored.
+- Upload overwrite uses the existing `file_token` field of Feishu's `upload_all` (or `upload_prepare` for >20 MB files). This field is supported by current Feishu Drive backends; if your tenant reports the overwrite protocol as unsupported, the sync report will show the failed item.
+- Deletions are never propagated.
+- Sync is manual (button or command palette); you can assign a hotkey to the command in Obsidian's Hotkeys settings.
+- Tokens and App Secret are stored in plain text in `<vault>/.obsidian/plugins/pdf-auto-annotate/data.json`. Keep that file private (it is in `.gitignore` of this repository) and be careful if your vault is synced to shared devices. Revoke access by disconnecting in the plugin and/or deleting the app in Feishu.
+- Feishu requires re-authorization after 365 days even with a refresh token.
+- If the plugin refreshes an access token while syncing and `refresh_token` is returned, the new refresh token replaces the old one.
 
 ## How title extraction works
 
@@ -76,7 +135,7 @@ Limitations:
 
 ## Development
 
-The plugin is a single self-contained `main.js` (CommonJS) with no build step and no npm dependencies. It uses only Obsidian's public plugin API (`Plugin`, `PluginSettingTab`, `Setting`, `Notice`, `loadPdfJs`, `normalizePath`).
+The plugin is a single self-contained `main.js` (CommonJS) with no build step and no npm dependencies. It uses Obsidian's public plugin API (`Plugin`, `PluginSettingTab`, `Setting`, `Notice`, `loadPdfJs`, `normalizePath`, `requestUrl`) plus Node's built-in `http` for the OAuth loopback callback. Feishu API calls are made with Obsidian's `requestUrl` to avoid CORS issues.
 
 ## License
 

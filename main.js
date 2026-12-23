@@ -1,14 +1,35 @@
 'use strict';
 
-const { Plugin, PluginSettingTab, Setting, Notice, loadPdfJs, normalizePath } = require('obsidian');
+const { Plugin, PluginSettingTab, Setting, Notice, loadPdfJs, normalizePath, requestUrl } = require('obsidian');
 
 const DEFAULT_SETTINGS = {
   sourceFolder: '原件',
   outputFolder: '阅读文件',
   openAfterCreate: true,
   notifyOnCreate: true,
-  backfillOnStart: true
+  backfillOnStart: true,
+  feishuFolderToken: '',
+  feishuSyncPdfs: true,
+  feishuSyncNotes: true,
+  feishuDirection: 'both',
+  feishuAppId: '',
+  feishuAppSecret: '',
+  feishuRedirectUri: 'http://127.0.0.1:17890/callback',
+  feishuAuth: null,
+  feishuSyncState: {},
+  feishuLastSyncAt: 0
 };
+
+const FEISHU_AUTHORIZE_URL = 'https://accounts.feishu.cn/open-apis/authen/v1/authorize';
+const FEISHU_TOKEN_URL = 'https://accounts.feishu.cn/oauth/v3/token';
+const FEISHU_API_BASE = 'https://open.feishu.cn/open-apis';
+const FEISHU_SCOPES = [
+  'drive:drive.metadata:readonly',
+  'drive:file:upload',
+  'drive:file:download',
+  'offline_access'
+];
+const FEISHU_SINGLE_UPLOAD_LIMIT = 20 * 1024 * 1024;
 
 /* -------------------------------------------------------------------------- */
 /* Title extraction                                                           */
@@ -428,6 +449,121 @@ function sleep(ms) {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Feishu Drive sync helpers                                                  */
+/* -------------------------------------------------------------------------- */
+
+class FeishuError extends Error {
+  constructor(message, code, status) {
+    super(message);
+    this.name = 'FeishuError';
+    this.code = code;
+    this.status = status;
+  }
+}
+
+function parseFeishuFolderToken(input) {
+  const raw = String(input || '').trim();
+  if (!raw) return '';
+  const folderMatch = /(?:folder\/|folder_token=)([A-Za-z0-9_-]+)/i.exec(raw);
+  if (folderMatch) return folderMatch[1];
+  const tokenMatch = /\b(fld[A-Za-z0-9_-]+)\b/.exec(raw);
+  if (tokenMatch) return tokenMatch[1];
+  return raw;
+}
+
+function randomHex(byteCount) {
+  const bytes = new Uint8Array(byteCount || 16);
+  if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === 'function') {
+    globalThis.crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  }
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function escapeHtml(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function remoteKindFromName(name) {
+  const s = String(name || '');
+  const dot = s.lastIndexOf('.');
+  if (dot < 0) return null;
+  const ext = s.slice(dot + 1).toLowerCase();
+  if (ext === 'pdf') return 'pdf';
+  if (ext === 'md') return 'note';
+  return null;
+}
+
+function safeLocalName(name) {
+  let s = cleanText(String(name || '')).replace(/[\\/]/g, '／').replace(/\0/g, '');
+  if (!s || s === '.' || s === '..') s = 'Untitled';
+  if (s.startsWith('.')) s = '_' + s;
+  if (utf8Length(s) > 240) {
+    const dot = s.lastIndexOf('.');
+    const ext = dot > 0 ? s.slice(dot) : '';
+    const base = dot > 0 ? s.slice(0, dot) : s;
+    s = truncateFilename(base, 180, 240 - utf8Length(ext)) + ext;
+  }
+  return s;
+}
+
+function feishuErrorMessage(data, status) {
+  if (!data) return `HTTP ${status || 'error'}`;
+  if (typeof data === 'string') return data || `HTTP ${status || 'error'}`;
+  const parts = [];
+  if (data.code !== undefined && data.code !== null && data.code !== 0) parts.push(`[${data.code}]`);
+  let msg = data.msg || data.message || data.error_description || '';
+  if (!msg && typeof data.error === 'string') msg = data.error;
+  if (!msg && data.error && typeof data.error === 'object') {
+    msg = data.error.message || data.error.msg || '';
+  }
+  if (msg) parts.push(msg);
+  else if (status) parts.push(`HTTP ${status}`);
+  const violations = data.error && Array.isArray(data.error.permission_violations)
+    ? data.error.permission_violations
+    : (Array.isArray(data.permission_violations) ? data.permission_violations : []);
+  if (violations.length) {
+    parts.push(`缺少权限：${violations.map((v) => v.subject || v.type || '').filter(Boolean).join(', ')}`);
+  }
+  return parts.join(' ') || `HTTP ${status || 'error'}`;
+}
+
+function buildMultipartBody(fields, file) {
+  const encoder = new TextEncoder();
+  const boundary = '----ObsidianFeishuBoundary' + randomHex(16);
+  const chunks = [];
+  for (const [name, value] of Object.entries(fields || {})) {
+    chunks.push(encoder.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${name}"\r\n\r\n${String(value)}\r\n`));
+  }
+  if (file) {
+    const filename = String(file.filename || 'file').replace(/["\\\r\n]/g, '_');
+    chunks.push(encoder.encode(`--${boundary}\r\nContent-Disposition: form-data; name="${file.name || 'file'}"; filename="${filename}"\r\nContent-Type: application/octet-stream\r\n\r\n`));
+    const data = file.data instanceof Uint8Array ? file.data : new Uint8Array(file.data);
+    chunks.push(data);
+    chunks.push(encoder.encode('\r\n'));
+  }
+  chunks.push(encoder.encode(`--${boundary}--\r\n`));
+  let total = 0;
+  for (const chunk of chunks) total += chunk.byteLength;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return {
+    body: out.buffer,
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    size: total
+  };
+}
+
+/* -------------------------------------------------------------------------- */
 /* Plugin                                                                     */
 /* -------------------------------------------------------------------------- */
 
@@ -437,6 +573,12 @@ class PdfAutoAnnotatePlugin extends Plugin {
     this.pendingTimers = new Map();
     this.processing = new Set();
     this.scanning = false;
+    this.syncing = false;
+    this.feishuAuthServer = null;
+    this.feishuAuthTimer = null;
+    this.feishuAuthResolve = null;
+    this.feishuAuthReject = null;
+    this.feishuTokenPromise = null;
 
     this.addSettingTab(new PdfAutoAnnotateSettingTab(this.app, this));
 
@@ -458,6 +600,30 @@ class PdfAutoAnnotatePlugin extends Plugin {
       }
     });
 
+    this.addCommand({
+      id: 'feishu-sync',
+      name: '同步飞书云文档',
+      callback: () => {
+        void this.syncFeishu();
+      }
+    });
+
+    this.addCommand({
+      id: 'feishu-upload',
+      name: '上传本地论文到飞书云文档',
+      callback: () => {
+        void this.syncFeishu('upload');
+      }
+    });
+
+    this.addCommand({
+      id: 'feishu-download',
+      name: '从飞书云文档下载论文',
+      callback: () => {
+        void this.syncFeishu('download');
+      }
+    });
+
     this.app.workspace.onLayoutReady(() => {
       if (this.settings.backfillOnStart) {
         setTimeout(() => {
@@ -472,12 +638,24 @@ class PdfAutoAnnotatePlugin extends Plugin {
       clearTimeout(timer);
     }
     if (this.pendingTimers) this.pendingTimers.clear();
+    this.stopFeishuAuthServer();
   }
 
   async loadSettings() {
     this.settings = Object.assign({}, DEFAULT_SETTINGS, await this.loadData());
     this.settings.sourceFolder = cleanFolderPath(this.settings.sourceFolder);
     this.settings.outputFolder = cleanFolderPath(this.settings.outputFolder);
+    if (!['both', 'upload', 'download'].includes(this.settings.feishuDirection)) this.settings.feishuDirection = 'both';
+    this.settings.feishuFolderToken = String(this.settings.feishuFolderToken || '');
+    this.settings.feishuAppId = String(this.settings.feishuAppId || '');
+    this.settings.feishuAppSecret = String(this.settings.feishuAppSecret || '');
+    this.settings.feishuRedirectUri = String(this.settings.feishuRedirectUri || DEFAULT_SETTINGS.feishuRedirectUri);
+    this.settings.feishuSyncPdfs = this.settings.feishuSyncPdfs !== false;
+    this.settings.feishuSyncNotes = this.settings.feishuSyncNotes !== false;
+    if (!this.settings.feishuSyncState || typeof this.settings.feishuSyncState !== 'object' || Array.isArray(this.settings.feishuSyncState)) {
+      this.settings.feishuSyncState = {};
+    }
+    if (this.settings.feishuAuth && typeof this.settings.feishuAuth !== 'object') this.settings.feishuAuth = null;
   }
 
   async saveSettings() {
@@ -782,6 +960,766 @@ class PdfAutoAnnotatePlugin extends Plugin {
       this.scanning = false;
     }
   }
+
+  /* ------------------------------ Feishu sync ------------------------------ */
+
+  stopFeishuAuthServer() {
+    this.finishFeishuAuth(new Error('飞书授权已取消'));
+  }
+
+  finishFeishuAuth(err, auth) {
+    if (this.feishuAuthTimer) {
+      clearTimeout(this.feishuAuthTimer);
+      this.feishuAuthTimer = null;
+    }
+    if (this.feishuAuthServer) {
+      try { this.feishuAuthServer.close(); } catch (e) { /* ignore */ }
+      this.feishuAuthServer = null;
+    }
+    const resolve = this.feishuAuthResolve;
+    const reject = this.feishuAuthReject;
+    this.feishuAuthResolve = null;
+    this.feishuAuthReject = null;
+    if (err) {
+      if (reject) reject(err);
+    } else if (resolve) {
+      resolve(auth);
+    }
+  }
+
+  startFeishuAuth() {
+    this.stopFeishuAuthServer();
+    const appId = String(this.settings.feishuAppId || '').trim();
+    const appSecret = String(this.settings.feishuAppSecret || '').trim();
+    const redirectUri = String(this.settings.feishuRedirectUri || '').trim();
+    if (!appId || !appSecret) {
+      return Promise.reject(new Error('请先填写飞书应用的 App ID 和 App Secret'));
+    }
+    let redirectUrl;
+    try {
+      redirectUrl = new URL(redirectUri);
+    } catch (e) {
+      return Promise.reject(new Error('回调地址格式不正确，例如 http://127.0.0.1:17890/callback'));
+    }
+    if (redirectUrl.protocol !== 'http:') {
+      return Promise.reject(new Error('回调地址需使用 http://127.0.0.1:<端口>/callback 格式'));
+    }
+    const host = redirectUrl.hostname || '127.0.0.1';
+    const port = Number(redirectUrl.port) || 80;
+    const callbackPath = redirectUrl.pathname || '/callback';
+    const state = randomHex(24);
+    const params = new URLSearchParams({
+      client_id: appId,
+      response_type: 'code',
+      redirect_uri: redirectUri,
+      scope: FEISHU_SCOPES.join(' '),
+      state
+    });
+    const authorizeUrl = `${FEISHU_AUTHORIZE_URL}?${params.toString()}`;
+    let http;
+    try {
+      http = require('http');
+    } catch (err) {
+      return Promise.reject(new Error('无法启动本地回调服务（该功能需要桌面版 Obsidian）'));
+    }
+
+    return new Promise((resolve, reject) => {
+      this.feishuAuthResolve = resolve;
+      this.feishuAuthReject = reject;
+      const sendHtml = (res, status, title, body) => {
+        try {
+          res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end(`<!doctype html><html><head><meta charset="utf-8"><title>${escapeHtml(title)}</title></head><body style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;padding:32px;line-height:1.6;"><h2>${escapeHtml(title)}</h2><p>${escapeHtml(body)}</p></body></html>`);
+        } catch (e) { /* ignore */ }
+      };
+      const server = http.createServer((req, res) => {
+        void (async () => {
+          try {
+            const reqUrl = new URL(req.url || '/', redirectUri);
+            if (reqUrl.pathname !== callbackPath) {
+              sendHtml(res, 404, 'Not Found', '页面不存在。');
+              return;
+            }
+            const receivedState = reqUrl.searchParams.get('state');
+            const code = reqUrl.searchParams.get('code');
+            const errorCode = reqUrl.searchParams.get('error');
+            if (receivedState !== state) {
+              sendHtml(res, 400, '授权校验失败', 'state 不匹配，请回到 Obsidian 重新发起授权。');
+              return;
+            }
+            if (!code) {
+              const message = errorCode === 'access_denied' ? '你拒绝了飞书授权。' : `未收到授权码（${errorCode || '未知错误'}）。`;
+              sendHtml(res, 400, '飞书授权失败', message);
+              this.finishFeishuAuth(new Error(message));
+              return;
+            }
+            try {
+              const auth = await this.exchangeFeishuCode(code, redirectUri);
+              this.settings.feishuAuth = auth;
+              await this.saveSettings();
+              sendHtml(res, 200, '飞书授权成功', '可以关闭此页面并返回 Obsidian。');
+              this.finishFeishuAuth(null, auth);
+            } catch (err) {
+              const message = err && err.message ? err.message : String(err);
+              sendHtml(res, 400, '飞书授权失败', message);
+              this.finishFeishuAuth(err);
+            }
+          } catch (err) {
+            sendHtml(res, 500, '飞书授权失败', err && err.message ? err.message : String(err));
+            this.finishFeishuAuth(err);
+          }
+        })();
+      });
+      server.on('error', (err) => {
+        this.finishFeishuAuth(new Error(`无法监听回调端口 ${host}:${port}：${err && err.message ? err.message : err}`));
+      });
+      server.listen(port, host, () => {
+        this.feishuAuthServer = server;
+        try {
+          if (navigator && navigator.clipboard && navigator.clipboard.writeText) {
+            void navigator.clipboard.writeText(authorizeUrl).catch(() => {});
+          }
+        } catch (e) { /* ignore */ }
+        let opened = null;
+        try {
+          opened = window.open(authorizeUrl, '_blank');
+        } catch (e) {
+          opened = null;
+        }
+        if (!opened) {
+          new Notice('无法自动打开浏览器，授权链接已复制到剪贴板，请在浏览器中打开完成飞书授权。', 9000);
+        } else {
+          new Notice('已在浏览器打开飞书授权页，请完成授权。', 6000);
+        }
+      });
+      this.feishuAuthTimer = setTimeout(() => {
+        new Notice('飞书授权超时（5 分钟），请重试。', 6000);
+        this.finishFeishuAuth(new Error('飞书授权超时（5 分钟），请重试'));
+      }, 5 * 60 * 1000);
+    });
+  }
+
+  async exchangeFeishuCode(code, redirectUri) {
+    const appId = String(this.settings.feishuAppId || '').trim();
+    const appSecret = String(this.settings.feishuAppSecret || '').trim();
+    const params = new URLSearchParams({
+      grant_type: 'authorization_code',
+      client_id: appId,
+      client_secret: appSecret,
+      code,
+      redirect_uri: redirectUri
+    });
+    return this.feishuFetchToken(params, '授权');
+  }
+
+  async feishuFetchToken(params, label) {
+    let res;
+    try {
+      res = await requestUrl({
+        url: FEISHU_TOKEN_URL,
+        method: 'POST',
+        contentType: 'application/x-www-form-urlencoded',
+        body: params.toString(),
+        throw: false
+      });
+    } catch (err) {
+      throw new Error(`飞书${label || '授权'}网络请求失败：${err && err.message ? err.message : err}`);
+    }
+    let data = null;
+    try {
+      data = res.json;
+    } catch (e) {
+      try {
+        data = res.text ? JSON.parse(res.text) : null;
+      } catch (e2) {
+        data = null;
+      }
+    }
+    if (res.status < 200 || res.status >= 300 || !data || data.error || (data.code !== undefined && data.code !== 0) || !data.access_token) {
+      throw new FeishuError(`飞书${label || '授权'}失败：${feishuErrorMessage(data, res.status)}`, data && data.code, res.status);
+    }
+    const expiresIn = Number(data.expires_in) || 0;
+    const refreshExpiresIn = Number(data.refresh_token_expires_in) || 0;
+    return {
+      accessToken: data.access_token,
+      refreshToken: data.refresh_token || null,
+      expiresAt: expiresIn > 0 ? Date.now() + expiresIn * 1000 : 0,
+      refreshExpiresAt: refreshExpiresIn > 0 ? Date.now() + refreshExpiresIn * 1000 : null,
+      scope: data.scope || '',
+      tokenType: data.token_type || 'Bearer',
+      appId: String(this.settings.feishuAppId || '').trim(),
+      updatedAt: Date.now()
+    };
+  }
+
+  async disconnectFeishu() {
+    this.stopFeishuAuthServer();
+    this.settings.feishuAuth = null;
+    await this.saveSettings();
+    new Notice('已断开飞书连接', 4000);
+  }
+
+  async ensureFeishuToken(forceRefresh) {
+    const auth = this.settings.feishuAuth;
+    const appId = String(this.settings.feishuAppId || '').trim();
+    const appSecret = String(this.settings.feishuAppSecret || '').trim();
+    if (!auth || !auth.accessToken) {
+      throw new Error('尚未连接飞书，请在插件设置中点击「连接飞书」完成授权');
+    }
+    if (auth.appId && appId && auth.appId !== appId) {
+      throw new Error('飞书 App ID 已变更，请重新连接飞书');
+    }
+    if (!forceRefresh && auth.expiresAt && Date.now() < auth.expiresAt - 60 * 1000) {
+      return auth.accessToken;
+    }
+    if (this.feishuTokenPromise) return this.feishuTokenPromise;
+    const snapshot = auth;
+    this.feishuTokenPromise = (async () => {
+      if (!snapshot.refreshToken) {
+        throw new Error('飞书授权已过期，请重新连接飞书');
+      }
+      const params = new URLSearchParams({
+        grant_type: 'refresh_token',
+        client_id: appId,
+        client_secret: appSecret,
+        refresh_token: snapshot.refreshToken
+      });
+      const fresh = await this.feishuFetchToken(params, '刷新授权');
+      if (!fresh.refreshToken) fresh.refreshToken = null;
+      this.settings.feishuAuth = fresh;
+      await this.saveSettings();
+      return fresh.accessToken;
+    })().finally(() => {
+      this.feishuTokenPromise = null;
+    });
+    return this.feishuTokenPromise;
+  }
+
+  async refreshFeishuTokenIfNeeded(failedToken) {
+    const auth = this.settings.feishuAuth;
+    if (auth && auth.accessToken && auth.accessToken !== failedToken) return auth.accessToken;
+    return this.ensureFeishuToken(true);
+  }
+
+  async feishuApiRequest(options, retried) {
+    const token = await this.ensureFeishuToken(false);
+    const query = options.query ? '?' + new URLSearchParams(options.query).toString() : '';
+    const url = FEISHU_API_BASE + options.path + query;
+    const headers = Object.assign({ Authorization: `Bearer ${token}` }, options.headers || {});
+    const req = {
+      url,
+      method: options.method || 'GET',
+      headers,
+      throw: false
+    };
+    if (options.contentType) req.contentType = options.contentType;
+    if (options.body !== undefined) req.body = options.body;
+    let res;
+    try {
+      res = await requestUrl(req);
+    } catch (err) {
+      throw new Error(`飞书网络请求失败：${err && err.message ? err.message : err}`);
+    }
+    const authInvalidCodes = [99991661, 99991663, 99991664, 99991665, 99991668, 99991677];
+    if (options.binaryResponse) {
+      if (res.status >= 200 && res.status < 300) return res.arrayBuffer;
+      let data = null;
+      try { data = res.json; } catch (e) {
+        try { data = res.text ? JSON.parse(res.text) : null; } catch (e2) { data = null; }
+      }
+      if (data && authInvalidCodes.includes(data.code) && !retried) {
+        await this.refreshFeishuTokenIfNeeded(token);
+        return this.feishuApiRequest(options, true);
+      }
+      throw new FeishuError(`飞书下载失败：${feishuErrorMessage(data, res.status)}`, data && data.code, res.status);
+    }
+    let data = null;
+    try {
+      data = res.json;
+    } catch (e) {
+      try { data = res.text ? JSON.parse(res.text) : null; } catch (e2) { data = null; }
+    }
+    if (res.status === 401 || (data && authInvalidCodes.includes(data.code))) {
+      if (!retried) {
+        await this.refreshFeishuTokenIfNeeded(token);
+        return this.feishuApiRequest(options, true);
+      }
+    }
+    if (res.status < 200 || res.status >= 300 || !data || (data.code !== undefined && data.code !== 0)) {
+      throw new FeishuError(`飞书接口错误：${feishuErrorMessage(data, res.status)}`, data && data.code, res.status);
+    }
+    return data.data !== undefined ? data.data : data;
+  }
+
+  async listFeishuFolder(folderToken) {
+    const map = new Map();
+    let pageToken = '';
+    for (let page = 0; page < 100; page++) {
+      const query = {
+        folder_token: folderToken,
+        page_size: '200',
+        order_by: 'EditedTime',
+        direction: 'DESC'
+      };
+      if (pageToken) query.page_token = pageToken;
+      const data = await this.feishuApiRequest({ path: '/drive/v1/files', method: 'GET', query });
+      for (const item of (data && data.files) || []) {
+        if (!item || item.type !== 'file' || typeof item.name !== 'string') continue;
+        if (!map.has(item.name)) map.set(item.name, item);
+      }
+      if (!data || !data.has_more || !data.next_page_token) break;
+      pageToken = data.next_page_token;
+    }
+    return map;
+  }
+
+  async ensureVaultFolder(folderPath) {
+    const folder = cleanFolderPath(folderPath);
+    if (!folder) return;
+    if (this.app.vault.getAbstractFileByPath(folder)) return;
+    const parts = folder.split('/');
+    let current = '';
+    for (const part of parts) {
+      current = current ? `${current}/${part}` : part;
+      if (!this.app.vault.getAbstractFileByPath(current)) {
+        try {
+          await this.app.vault.createFolder(current);
+        } catch (err) {
+          if (!this.app.vault.getAbstractFileByPath(current)) throw err;
+        }
+      }
+    }
+  }
+
+  async safeStat(fileOrPath) {
+    const path = typeof fileOrPath === 'string' ? fileOrPath : (fileOrPath && fileOrPath.path);
+    if (!path) return null;
+    try {
+      const stat = await this.app.vault.adapter.stat(path);
+      if (stat && typeof stat.mtime === 'number') return stat;
+    } catch (err) { /* fall through */ }
+    if (fileOrPath && typeof fileOrPath === 'object' && fileOrPath.stat && typeof fileOrPath.stat.mtime === 'number') {
+      return fileOrPath.stat;
+    }
+    return null;
+  }
+
+  async collectLocalFeishuFiles() {
+    const entries = [];
+    const sourceFolder = cleanFolderPath(this.settings.sourceFolder);
+    if (this.settings.feishuSyncPdfs) {
+      const source = sourceFolder ? this.app.vault.getAbstractFileByPath(sourceFolder) : null;
+      if (source && source.children) {
+        for (const child of source.children) {
+          if (!this.isPdfFile(child)) continue;
+          const stat = await this.safeStat(child);
+          entries.push({
+            name: child.name,
+            kind: 'pdf',
+            file: child,
+            path: child.path,
+            folder: sourceFolder,
+            mtimeMs: stat && stat.mtime ? Number(stat.mtime) : 0,
+            size: stat && stat.size ? Number(stat.size) : 0
+          });
+        }
+      }
+    }
+    const outputFolder = cleanFolderPath(this.settings.outputFolder);
+    if (this.settings.feishuSyncNotes) {
+      const output = outputFolder ? this.app.vault.getAbstractFileByPath(outputFolder) : null;
+      if (output && output.children) {
+        for (const child of output.children) {
+          if (!this.isMarkdownFile(child)) continue;
+          const stat = await this.safeStat(child);
+          entries.push({
+            name: child.name,
+            kind: 'note',
+            file: child,
+            path: child.path,
+            folder: outputFolder,
+            mtimeMs: stat && stat.mtime ? Number(stat.mtime) : 0,
+            size: stat && stat.size ? Number(stat.size) : 0
+          });
+        }
+      }
+    }
+    return entries;
+  }
+
+  async uploadLocalEntryToFeishu(entry, existingRemoteToken) {
+    const folderToken = parseFeishuFolderToken(this.settings.feishuFolderToken);
+    let dataBytes;
+    if (entry.kind === 'pdf') {
+      dataBytes = new Uint8Array(await this.app.vault.readBinary(entry.file));
+    } else {
+      const text = await this.app.vault.read(entry.file);
+      dataBytes = new TextEncoder().encode(text);
+    }
+    if (!dataBytes.byteLength) throw new Error('文件为空，无法上传');
+
+    if (dataBytes.byteLength <= FEISHU_SINGLE_UPLOAD_LIMIT) {
+      const fields = {
+        file_name: entry.name,
+        parent_type: 'explorer',
+        parent_node: folderToken,
+        size: String(dataBytes.byteLength)
+      };
+      if (existingRemoteToken) fields.file_token = existingRemoteToken;
+      const multipart = buildMultipartBody(fields, {
+        name: 'file',
+        filename: entry.name,
+        data: dataBytes
+      });
+      const result = await this.feishuApiRequest({
+        path: '/drive/v1/files/upload_all',
+        method: 'POST',
+        contentType: multipart.contentType,
+        body: multipart.body
+      });
+      if (!result || !result.file_token) throw new Error('飞书上传未返回 file_token');
+      return result.file_token;
+    }
+
+    const prepareBody = {
+      file_name: entry.name,
+      parent_type: 'explorer',
+      parent_node: folderToken,
+      size: dataBytes.byteLength
+    };
+    if (existingRemoteToken) prepareBody.file_token = existingRemoteToken;
+    const prepare = await this.feishuApiRequest({
+      path: '/drive/v1/files/upload_prepare',
+      method: 'POST',
+      contentType: 'application/json; charset=utf-8',
+      body: JSON.stringify(prepareBody)
+    });
+    if (!prepare || !prepare.upload_id || !prepare.block_num) {
+      throw new Error('飞书分片上传预上传返回数据不完整');
+    }
+    const uploadId = prepare.upload_id;
+    const blockSize = Number(prepare.block_size) || 4 * 1024 * 1024;
+    const blockNum = Number(prepare.block_num);
+    for (let seq = 0; seq < blockNum; seq++) {
+      const start = seq * blockSize;
+      const end = Math.min(dataBytes.byteLength, start + blockSize);
+      const chunk = dataBytes.subarray(start, end);
+      const multipart = buildMultipartBody({
+        upload_id: uploadId,
+        seq: String(seq),
+        size: String(chunk.byteLength)
+      }, {
+        name: 'file',
+        filename: 'chunk.bin',
+        data: chunk
+      });
+      await this.feishuApiRequest({
+        path: '/drive/v1/files/upload_part',
+        method: 'POST',
+        contentType: multipart.contentType,
+        body: multipart.body
+      });
+    }
+    const finish = await this.feishuApiRequest({
+      path: '/drive/v1/files/upload_finish',
+      method: 'POST',
+      contentType: 'application/json; charset=utf-8',
+      body: JSON.stringify({ upload_id: uploadId, block_num: blockNum })
+    });
+    if (!finish || !finish.file_token) throw new Error('飞书分片上传未返回 file_token');
+    return finish.file_token;
+  }
+
+  async renameFeishuFile(fileToken, newTitle) {
+    return this.feishuApiRequest({
+      path: `/drive/v1/files/${encodeURIComponent(fileToken)}`,
+      method: 'PATCH',
+      query: { type: 'file' },
+      contentType: 'application/json; charset=utf-8',
+      body: JSON.stringify({ new_title: newTitle })
+    });
+  }
+
+  async feishuDownloadToLocal(remoteName, remoteItem, existingLocal, kind) {
+    const folderPath = kind === 'pdf' ? cleanFolderPath(this.settings.sourceFolder) : cleanFolderPath(this.settings.outputFolder);
+    const localName = safeLocalName(remoteName);
+    const targetPath = joinPath(folderPath, localName);
+    const arrayBuffer = await this.feishuApiRequest({
+      path: `/drive/v1/files/${encodeURIComponent(remoteItem.token)}/download`,
+      method: 'GET',
+      binaryResponse: true
+    });
+    await this.ensureVaultFolder(folderPath);
+    let file = existingLocal && existingLocal.file ? existingLocal.file : this.app.vault.getAbstractFileByPath(targetPath);
+    if (kind === 'note') {
+      const text = new TextDecoder('utf-8').decode(new Uint8Array(arrayBuffer));
+      if (file && typeof file.path === 'string' && !Array.isArray(file.children)) {
+        await this.app.vault.modify(file, text);
+      } else {
+        file = await this.app.vault.create(targetPath, text);
+      }
+    } else {
+      if (file && typeof file.path === 'string' && !Array.isArray(file.children)) {
+        await this.app.vault.modifyBinary(file, arrayBuffer);
+      } else {
+        file = await this.app.vault.createBinary(targetPath, arrayBuffer);
+      }
+    }
+    return file;
+  }
+
+  async syncFeishu(directionOverride) {
+    if (this.syncing) {
+      new Notice('正在同步飞书云文档，请稍候…', 3000);
+      return null;
+    }
+    const direction = directionOverride || this.settings.feishuDirection || 'both';
+    const folderToken = parseFeishuFolderToken(this.settings.feishuFolderToken);
+    if (!folderToken) {
+      new Notice('飞书同步失败：请先在插件设置中填写飞书云文档文件夹链接或 token', 7000);
+      return null;
+    }
+    if (!this.settings.feishuSyncPdfs && !this.settings.feishuSyncNotes) {
+      new Notice('飞书同步失败：请至少开启同步 PDF 原件或阅读笔记', 6000);
+      return null;
+    }
+    this.syncing = true;
+    const report = { uploaded: 0, downloaded: 0, skipped: 0, failed: 0, renamed: 0, errors: [] };
+    let progressNotice = null;
+    try {
+      progressNotice = new Notice('正在同步飞书云文档…', 0);
+      await this.ensureFeishuToken(false);
+      const remoteMap = await this.listFeishuFolder(folderToken);
+      let localEntries = await this.collectLocalFeishuFiles();
+      const localMap = new Map(localEntries.map((entry) => [entry.name, entry]));
+      const state = Object.assign({}, this.settings.feishuSyncState || {});
+      const touchedNames = new Set();
+      const failedNames = new Set();
+      const allowedKind = (kind) => kind === 'pdf'
+        ? !!this.settings.feishuSyncPdfs
+        : (kind === 'note' ? !!this.settings.feishuSyncNotes : false);
+
+      // Local rename -> rename the matching remote file (keeps the same file token).
+      if (direction !== 'download') {
+        for (const entry of localEntries) {
+          if (remoteMap.has(entry.name)) continue;
+          if (!allowedKind(entry.kind)) continue;
+          let oldName = null;
+          for (const [candidateName, prev] of Object.entries(state)) {
+            if (candidateName === entry.name) continue;
+            if (localMap.has(candidateName)) continue;
+            const remoteOld = remoteMap.get(candidateName);
+            if (!remoteOld) continue;
+            if (remoteKindFromName(candidateName) !== entry.kind) continue;
+            if (!prev || !prev.remoteToken || prev.remoteToken !== remoteOld.token) continue;
+            if (String(prev.remoteMtime) !== String(remoteOld.modified_time)) continue;
+            if (prev.localMtime && Math.abs(Number(entry.mtimeMs) - Number(prev.localMtime)) > 2000) continue;
+            oldName = candidateName;
+            break;
+          }
+          if (!oldName) continue;
+          const remoteOld = remoteMap.get(oldName);
+          try {
+            await this.renameFeishuFile(remoteOld.token, entry.name);
+            const nowSec = String(Math.floor(Date.now() / 1000));
+            remoteMap.delete(oldName);
+            remoteMap.set(entry.name, Object.assign({}, remoteOld, { name: entry.name, modified_time: nowSec }));
+            delete state[oldName];
+            state[entry.name] = {
+              localMtime: entry.mtimeMs || 0,
+              remoteMtime: nowSec,
+              remoteToken: remoteOld.token
+            };
+            touchedNames.add(entry.name);
+            report.renamed += 1;
+          } catch (err) {
+            console.warn('[pdf-auto-annotate] feishu rename failed', oldName, entry.name, err);
+          }
+        }
+      }
+
+      // Remote rename -> rename the local file by matching the file token recorded in sync state.
+      if (direction !== 'upload') {
+        const tokenToRemoteName = new Map();
+        for (const [name, item] of remoteMap.entries()) tokenToRemoteName.set(item.token, name);
+        for (const [oldName, prev] of Object.entries(state)) {
+          if (!prev || !prev.remoteToken) continue;
+          const newName = tokenToRemoteName.get(prev.remoteToken);
+          if (!newName || newName === oldName) continue;
+          const localOld = localMap.get(oldName);
+          if (!localOld) continue;
+          if (localMap.has(newName)) continue;
+          if (!allowedKind(localOld.kind)) continue;
+          if (remoteKindFromName(newName) !== localOld.kind) continue;
+          const localName = safeLocalName(newName);
+          const targetPath = joinPath(localOld.folder, localName);
+          try {
+            const renamedFile = await this.app.vault.rename(localOld.file, targetPath);
+            const stat = await this.safeStat(renamedFile || localOld.file);
+            const updated = Object.assign({}, localOld, {
+              name: localName,
+              file: renamedFile || localOld.file,
+              path: targetPath,
+              mtimeMs: stat && stat.mtime ? Number(stat.mtime) : localOld.mtimeMs
+            });
+            localMap.delete(oldName);
+            localEntries = localEntries.filter((item) => item !== localOld);
+            localEntries.push(updated);
+            localMap.set(localName, updated);
+            const remoteItem = remoteMap.get(newName);
+            delete state[oldName];
+            if (remoteItem) {
+              state[localName] = {
+                localMtime: updated.mtimeMs || 0,
+                remoteMtime: String(remoteItem.modified_time || ''),
+                remoteToken: remoteItem.token || ''
+              };
+              touchedNames.add(localName);
+            }
+            report.renamed += 1;
+          } catch (err) {
+            console.warn('[pdf-auto-annotate] local rename for remote rename failed', oldName, newName, err);
+          }
+        }
+      }
+
+      const allNames = Array.from(new Set([...localMap.keys(), ...remoteMap.keys()]))
+        .sort((a, b) => a.localeCompare(b));
+
+      for (const name of allNames) {
+        const local = localMap.get(name) || null;
+        const remote = remoteMap.get(name) || null;
+        const kind = local ? local.kind : remoteKindFromName(name);
+        if (!kind || !allowedKind(kind)) continue;
+        try {
+          if (local && !remote) {
+            if (direction === 'download') {
+              report.skipped += 1;
+              continue;
+            }
+            await this.uploadLocalEntryToFeishu(local, null);
+            report.uploaded += 1;
+            touchedNames.add(name);
+          } else if (!local && remote) {
+            if (direction === 'upload') {
+              report.skipped += 1;
+              continue;
+            }
+            const prevDeleted = state[name] || null;
+            const remoteUnchanged = prevDeleted &&
+              prevDeleted.remoteToken === remote.token &&
+              String(prevDeleted.remoteMtime) === String(remote.modified_time);
+            if (prevDeleted && remoteUnchanged && direction !== 'download') {
+              // The local file was deleted or renamed after the last sync; do not resurrect it.
+              report.skipped += 1;
+              continue;
+            }
+            await this.feishuDownloadToLocal(name, remote, null, kind);
+            report.downloaded += 1;
+            touchedNames.add(name);
+          } else {
+            const prev = state[name] || null;
+            const localMtime = Number(local.mtimeMs) || 0;
+            const remoteMtime = Number(remote.modified_time) * 1000 || 0;
+            const localChanged = !prev || !prev.localMtime || Math.abs(localMtime - Number(prev.localMtime)) > 1500;
+            const remoteChanged = !prev || String(prev.remoteMtime) !== String(remote.modified_time);
+            if (!localChanged && !remoteChanged) {
+              report.skipped += 1;
+              continue;
+            }
+            let action;
+            if (localChanged && !remoteChanged) action = 'upload';
+            else if (!localChanged && remoteChanged) action = 'download';
+            else {
+              if (Math.abs(localMtime - remoteMtime) <= 1500) {
+                report.skipped += 1;
+                continue;
+              }
+              action = localMtime > remoteMtime ? 'upload' : 'download';
+            }
+            if (action === 'upload') {
+              if (direction === 'download') {
+                report.skipped += 1;
+                continue;
+              }
+              await this.uploadLocalEntryToFeishu(local, remote.token);
+              report.uploaded += 1;
+              touchedNames.add(name);
+            } else {
+              if (direction === 'upload') {
+                report.skipped += 1;
+                continue;
+              }
+              await this.feishuDownloadToLocal(name, remote, local, kind);
+              report.downloaded += 1;
+              touchedNames.add(name);
+            }
+          }
+        } catch (err) {
+          report.failed += 1;
+          failedNames.add(name);
+          report.errors.push(`${name}: ${err && err.message ? err.message : err}`);
+          console.error('[pdf-auto-annotate] feishu sync item failed', name, err);
+        }
+      }
+
+      let remoteAfter = null;
+      if (touchedNames.size > 0) {
+        try {
+          remoteAfter = await this.listFeishuFolder(folderToken);
+        } catch (err) {
+          console.warn('[pdf-auto-annotate] could not refresh remote list for sync state', err);
+        }
+      }
+      const localAfterMap = new Map((await this.collectLocalFeishuFiles()).map((entry) => [entry.name, entry]));
+      const effectiveRemote = remoteAfter || remoteMap;
+      const newState = Object.assign({}, state);
+      for (const name of touchedNames) {
+        if (failedNames.has(name)) continue;
+        const local = localAfterMap.get(name) || null;
+        const remote = effectiveRemote.get(name) || null;
+        if (local && remote) {
+          newState[name] = {
+            localMtime: local.mtimeMs || 0,
+            remoteMtime: String(remote.modified_time || ''),
+            remoteToken: remote.token || ''
+          };
+        }
+      }
+      const presentNames = new Set([...localAfterMap.keys(), ...effectiveRemote.keys()]);
+      for (const key of Object.keys(newState)) {
+        if (!presentNames.has(key)) delete newState[key];
+      }
+      this.settings.feishuSyncState = newState;
+      this.settings.feishuLastSyncAt = Date.now();
+      await this.saveSettings();
+
+      if (progressNotice) {
+        progressNotice.hide();
+        progressNotice = null;
+      }
+      const summary = `飞书同步完成：上传 ${report.uploaded}，下载 ${report.downloaded}${report.renamed ? `，重命名 ${report.renamed}` : ''}，跳过 ${report.skipped}${report.failed ? `，失败 ${report.failed}` : ''}`;
+      if (report.failed) {
+        new Notice(`${summary}\n${report.errors[0]}`, 9000);
+      } else {
+        new Notice(summary, 5000);
+      }
+      return report;
+    } catch (err) {
+      if (progressNotice) {
+        progressNotice.hide();
+        progressNotice = null;
+      }
+      console.error('[pdf-auto-annotate] feishu sync failed', err);
+      new Notice(`飞书同步失败：${err && err.message ? err.message : err}`, 8000);
+      return null;
+    } finally {
+      this.syncing = false;
+      if (progressNotice) {
+        try { progressNotice.hide(); } catch (e) { /* ignore */ }
+      }
+    }
+  }
 }
 
 class PdfAutoAnnotateSettingTab extends PluginSettingTab {
@@ -855,6 +1793,146 @@ class PdfAutoAnnotateSettingTab extends PluginSettingTab {
         .onClick(() => {
           void this.plugin.scanMissing({ silent: false });
         }));
+
+    containerEl.createEl('h3', { text: '飞书云文档同步' });
+    containerEl.createEl('p', {
+      cls: 'setting-item-description',
+      text: '需要先在飞书开放平台创建自建应用并授权。插件只同步 PDF 与 Markdown 笔记，不会删除任何一端的文件。'
+    });
+
+    new Setting(containerEl)
+      .setName('飞书云文档文件夹')
+      .setDesc('粘贴飞书云文档文件夹链接（如 https://xxx.feishu.cn/drive/folder/fldcn...）或直接填文件夹 token（fldcn...）')
+      .addText((text) => text
+        .setPlaceholder('https://.../drive/folder/fldcn... 或 fldcn...')
+        .setValue(this.plugin.settings.feishuFolderToken)
+        .onChange(async (value) => {
+          this.plugin.settings.feishuFolderToken = value.trim();
+          await this.plugin.saveSettings();
+        }));
+
+    new Setting(containerEl)
+      .setName('同步方向')
+      .setDesc('双向同步时按修改时间较新的一方覆盖较旧的一方；不会删除任何文件')
+      .addDropdown((dropdown) => dropdown
+        .addOption('both', '双向同步')
+        .addOption('upload', '仅上传到飞书')
+        .addOption('download', '仅从飞书下载')
+        .setValue(this.plugin.settings.feishuDirection)
+        .onChange(async (value) => {
+          this.plugin.settings.feishuDirection = value;
+          await this.plugin.saveSettings();
+        }));
+
+    new Setting(containerEl)
+      .setName('同步 PDF 原件')
+      .setDesc('同步「原件文件夹」中的 PDF 文件')
+      .addToggle((toggle) => toggle
+        .setValue(this.plugin.settings.feishuSyncPdfs)
+        .onChange(async (value) => {
+          this.plugin.settings.feishuSyncPdfs = value;
+          await this.plugin.saveSettings();
+        }));
+
+    new Setting(containerEl)
+      .setName('同步阅读笔记')
+      .setDesc('同时同步「阅读文件夹」中的 Markdown 笔记')
+      .addToggle((toggle) => toggle
+        .setValue(this.plugin.settings.feishuSyncNotes)
+        .onChange(async (value) => {
+          this.plugin.settings.feishuSyncNotes = value;
+          await this.plugin.saveSettings();
+        }));
+
+    new Setting(containerEl)
+      .setName('飞书 App ID')
+      .setDesc('飞书开放平台自建应用的 App ID')
+      .addText((text) => text
+        .setPlaceholder('cli_...')
+        .setValue(this.plugin.settings.feishuAppId)
+        .onChange(async (value) => {
+          this.plugin.settings.feishuAppId = value.trim();
+          await this.plugin.saveSettings();
+        }));
+
+    new Setting(containerEl)
+      .setName('飞书 App Secret')
+      .setDesc('保存在本仓库的插件 data.json 中，请勿公开或提交到公开仓库')
+      .addText((text) => {
+        text.inputEl.type = 'password';
+        text.setPlaceholder('App Secret')
+          .setValue(this.plugin.settings.feishuAppSecret)
+          .onChange(async (value) => {
+            this.plugin.settings.feishuAppSecret = value.trim();
+            await this.plugin.saveSettings();
+          });
+      });
+
+    new Setting(containerEl)
+      .setName('本地回调地址')
+      .setDesc('需与飞书开发者后台「安全设置 → 重定向 URL」中填写的完全一致，默认 http://127.0.0.1:17890/callback')
+      .addText((text) => text
+        .setPlaceholder('http://127.0.0.1:17890/callback')
+        .setValue(this.plugin.settings.feishuRedirectUri)
+        .onChange(async (value) => {
+          this.plugin.settings.feishuRedirectUri = value.trim();
+          await this.plugin.saveSettings();
+        }));
+
+    const feishuAuth = this.plugin.settings.feishuAuth;
+    const authText = feishuAuth && feishuAuth.accessToken
+      ? `已连接飞书${feishuAuth.scope ? `（已授权：${feishuAuth.scope}）` : ''}${feishuAuth.expiresAt ? `，当前 token 有效期至 ${new Date(feishuAuth.expiresAt).toLocaleString()}` : ''}`
+      : '尚未连接飞书';
+    const lastSyncText = this.plugin.settings.feishuLastSyncAt
+      ? new Date(this.plugin.settings.feishuLastSyncAt).toLocaleString()
+      : '从未同步';
+    containerEl.createEl('p', { cls: 'setting-item-description', text: `连接状态：${authText}` });
+    containerEl.createEl('p', { cls: 'setting-item-description', text: `上次同步：${lastSyncText}` });
+
+    new Setting(containerEl)
+      .setName('飞书账号授权')
+      .setDesc('点击后在浏览器中打开飞书授权页，完成授权后会自动回到 Obsidian。需要应用已开通 drive:drive.metadata:readonly、drive:file:upload、drive:file:download、offline_access 权限')
+      .addButton((button) => button
+        .setButtonText('连接飞书')
+        .setCta()
+        .onClick(async () => {
+          try {
+            await this.plugin.startFeishuAuth();
+            new Notice('飞书连接成功', 4000);
+            this.display();
+          } catch (err) {
+            if (!err || !/取消/.test(String(err.message || err))) {
+              new Notice(`飞书授权失败：${err && err.message ? err.message : err}`, 8000);
+            }
+            this.display();
+          }
+        }))
+      .addButton((button) => button
+        .setButtonText('断开连接')
+        .onClick(async () => {
+          await this.plugin.disconnectFeishu();
+          this.display();
+        }));
+
+    new Setting(containerEl)
+      .setName('立即同步')
+      .setDesc('按当前同步方向和内容立即同步飞书云文档')
+      .addButton((button) => button
+        .setButtonText('立即同步')
+        .setCta()
+        .onClick(() => {
+          void this.plugin.syncFeishu().then(() => this.display());
+        }))
+      .addButton((button) => button
+        .setButtonText('仅上传')
+        .onClick(() => {
+          void this.plugin.syncFeishu('upload').then(() => this.display());
+        }))
+      .addButton((button) => button
+        .setButtonText('仅下载')
+        .onClick(() => {
+          void this.plugin.syncFeishu('download').then(() => this.display());
+        }));
   }
 }
 
@@ -869,5 +1947,10 @@ module.exports._internals = {
   cleanText,
   isJournalName,
   validateMetadataTitle,
-  extractPageTitle
+  extractPageTitle,
+  parseFeishuFolderToken,
+  buildMultipartBody,
+  feishuErrorMessage,
+  safeLocalName,
+  remoteKindFromName
 };
